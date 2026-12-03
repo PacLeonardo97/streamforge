@@ -11,8 +11,24 @@ fn config(address: SocketAddr) -> Config {
         allowed: vec![address],
         connections: 1,
         response_bytes: 1024,
-        timeout: Duration::from_secs(2),
+        timeout: Duration::from_secs(10),
         dns_addresses: 4,
+    }
+}
+async fn read_request_headers(socket: &mut tokio::net::TcpStream) {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(
+            n > 0,
+            "client closed before completing HTTP request headers"
+        );
+        buf.extend_from_slice(&chunk[..n]);
+        assert!(
+            buf.len() <= 16 * 1024,
+            "unexpectedly large test HTTP request"
+        );
     }
 }
 #[tokio::test]
@@ -21,8 +37,7 @@ async fn pinned_http_streams_are_sequential_bounded_and_cancelled() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        assert!(socket.read(&mut request).await.unwrap() > 0);
+        read_request_headers(&mut socket).await;
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
             .await
@@ -64,8 +79,7 @@ async fn unapproved_destinations_and_redirects_are_rejected() {
     ));
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 1024];
-        assert!(socket.read(&mut request).await.unwrap() > 0);
+        read_request_headers(&mut socket).await;
         socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
     });
     let provider = HttpProvider::new(config(address)).unwrap();

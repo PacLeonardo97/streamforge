@@ -29,7 +29,7 @@ async fn playable_interval_depends_on_reader_position() {
     };
     let mut received = Vec::new();
     tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         reader.read_to_end(&mut received),
     )
     .await

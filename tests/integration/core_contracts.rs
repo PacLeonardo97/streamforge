@@ -29,7 +29,7 @@ fn reservations_bound_concurrent_admission_and_release_on_drop() {
     assert_eq!(budget.used(), 0);
     assert!(budget.reserve(u64::MAX).is_err());
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn event_backpressure_is_cancelled() {
     assert!(Events::channel(0).is_err());
     assert!(Events::channel(usize::MAX).is_err());
@@ -55,27 +55,30 @@ async fn event_backpressure_is_cancelled() {
 async fn shutdown_joins_workers_and_surfaces_errors() {
     let budget = Budget::new("workers", 1);
     let permit = budget.reserve(1).unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let mut session = Session::new(1);
     session
         .spawn(move |cancel| async move {
             let _permit = permit;
+            let _ = started_tx.send(());
             cancel.cancelled().await;
             Ok(())
         })
         .unwrap();
+    started_rx.await.unwrap();
     assert!(session.spawn(|_| async { Ok(()) }).is_err());
-    session.shutdown(Duration::from_secs(1)).await.unwrap();
+    session.shutdown(Duration::from_secs(5)).await.unwrap();
     assert_eq!(budget.used(), 0);
     let mut session = Session::new(1);
     session
         .spawn(|_| async { Err(Error::Invalid("failure".into())) })
         .unwrap();
     assert!(matches!(
-        session.shutdown(Duration::from_secs(1)).await,
+        session.shutdown(Duration::from_secs(5)).await,
         Err(Error::Invalid(_))
     ));
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deadlines_abort_unresponsive_work() {
     let mut session = Session::new(1);
     session

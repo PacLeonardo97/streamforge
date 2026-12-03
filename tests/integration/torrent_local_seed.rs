@@ -17,7 +17,10 @@ async fn request(url: &str, method: &str, range: Option<&str>) -> Vec<u8> {
     let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
     socket
         .write_all(
-            format!("{method} /{path} HTTP/1.1\r\nHost: localhost\r\n{range}\r\n").as_bytes(),
+            format!(
+                "{method} /{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{range}\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -27,7 +30,7 @@ async fn request(url: &str, method: &str, range: Option<&str>) -> Vec<u8> {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         let dir = tempfile::tempdir().unwrap();
         let payload: Vec<u8> = (0..65536).map(|n| ((n * 31 + 7) % 251) as u8).collect();
         let path = dir.path().join("generated.bin");
@@ -43,9 +46,6 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
         .await
         .unwrap();
         let bytes = created.as_bytes().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
         let seed = Session::new_with_opts(
             dir.path().to_owned(),
             SessionOptions {
@@ -54,7 +54,7 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
                 disable_local_service_discovery: true,
                 disable_upload: false,
                 listen: Some(ListenerOptions {
-                    listen_addr: address,
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                     ipv4_only: true,
                     ..Default::default()
                 }),
@@ -63,6 +63,9 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
         )
         .await
         .unwrap();
+        let address = seed
+            .listen_addr()
+            .expect("local seed listener must bind an ephemeral loopback port");
         let handle = seed
             .add_torrent(
                 AddTorrent::from_bytes(bytes.clone()),

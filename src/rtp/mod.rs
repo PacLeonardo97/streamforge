@@ -288,4 +288,19 @@ mod tests {
         let mut p = Pacer::new(tokio::time::Instant::now(), 48000).unwrap();
         assert!(matches!(p.wait(0, &token).await, Err(Error::Cancelled)));
     }
+    #[tokio::test(start_paused = true)]
+    async fn pacing_advances_controlled_clock_and_handles_wraparound() {
+        let token = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let mut p = Pacer::new(start, 48_000).unwrap();
+        // First packet initializes the timeline without waiting.
+        p.wait(u32::MAX - 479, &token).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // Wrapping forward by 960 ticks at 48 kHz advances the paused clock by exactly 20 ms.
+        p.wait(480, &token).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(20));
+        // Another 960 ticks advances to 40 ms total.
+        p.wait(1440, &token).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(40));
+    }
 }

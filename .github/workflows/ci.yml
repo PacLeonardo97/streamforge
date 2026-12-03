@@ -43,10 +43,20 @@ jobs:
       - name: Verify native platform and media tools
         shell: bash
         run: |
+          PYTHON=$(command -v python3 || command -v python)
           rustc -vV
-          python -c "import subprocess; assert 'host: ${{ matrix.target }}' in subprocess.check_output(['rustc', '-vV'], text=True)"
+          cargo --version
+          "$PYTHON" -c "import os, platform, subprocess; print(f'os={platform.system()} release={platform.release()} arch={platform.machine()} cpus={os.cpu_count()}'); assert 'host: ${{ matrix.target }}' in subprocess.check_output(['rustc', '-vV'], text=True)"
           ffmpeg -version
           ffprobe -version
+          "$PYTHON" -c "import subprocess
+encoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders'], text=True)
+decoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-decoders'], text=True)
+for codec in ['libopus', 'libvpx', 'libx264', 'aac', 'pcm_s16le']:
+    assert codec in encoders, f'missing required encoder: {codec}'
+for codec in ['opus', 'vp8', 'h264', 'aac', 'pcm_s16le']:
+    assert codec in decoders, f'missing required decoder: {codec}'
+print('Verified required FFmpeg encoders and decoders')"
       - name: Install security tools
         run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.2
       - name: Quality gates

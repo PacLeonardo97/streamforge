@@ -2,6 +2,9 @@
 #[cfg(feature = "torrent")]
 #[path = "../fixtures/local_seed.rs"]
 mod fixture;
+#[cfg(feature = "ffmpeg")]
+#[path = "../fixtures/media.rs"]
+mod media_fixture;
 #[cfg(feature = "torrent")]
 #[path = "20261203_080416_rejectOversizedStorage.rs"]
 mod regression_20261203_080416_reject_oversized_storage;
@@ -11,3 +14,6 @@ mod regression_20261203_080417_distinguish_playable_bytes;
 #[cfg(feature = "torrent")]
 #[path = "20261203_080418_boundSessionOwnership.rs"]
 mod regression_20261203_080418_bound_session_ownership;
+#[cfg(feature = "ffmpeg")]
+#[path = "20261203_091411_pcmCodecDelayAndDeterministicWav.rs"]
+mod regression_20261203_091411_pcm_codec_delay_and_deterministic_wav;

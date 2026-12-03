@@ -274,8 +274,18 @@ impl Ffmpeg {
         }
         Ok(output.stdout)
     }
-    /// Decode a bounded PCM excerpt as signed little-endian 16-bit samples.
-    /// Duration, channel count and sample rate determine allocation; stdout limit
+    /// Decode a bounded PCM excerpt as signed little-endian 16-bit interleaved samples.
+    ///
+    /// `duration` is a bounded upper limit, not a padded exact output length:
+    /// - Short inputs terminate at EOF without silent padding.
+    /// - Uncompressed zero-delay inputs (such as PCM WAV) of at least `duration`
+    ///   produce exact frame counts (`duration * sample_rate`).
+    /// - Compressed codecs with pre-skip or codec delay (such as Opus in WebM) may
+    ///   yield fewer frames than `duration * sample_rate` depending on container
+    ///   timestamps and FFmpeg build behavior.
+    /// - Returned bytes are guaranteed to be frame-aligned (`len % (channels * 2) == 0`).
+    ///
+    /// Duration, channel count and sample rate determine allocation; `stdout_bytes`
     /// remains enforced independently. This is an excerpt API, not an unbounded stream.
     pub async fn pcm(
         &self,
@@ -319,9 +329,14 @@ impl Ffmpeg {
             "s16le",
             "pipe:1",
         ]));
-        self.run(self.config.ffmpeg.as_os_str(), &args, cancel)
-            .await
-            .map(|o| o.stdout)
+        let output = self
+            .run(self.config.ffmpeg.as_os_str(), &args, cancel)
+            .await?;
+        let frame_bytes = usize::from(channels) * 2;
+        if !output.stdout.len().is_multiple_of(frame_bytes) {
+            return Err(Error::Invalid("PCM output is not frame-aligned".into()));
+        }
+        Ok(output.stdout)
     }
     /// List compiled accelerators. This inventory does not claim device usability.
     pub async fn compiled_accelerators(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
