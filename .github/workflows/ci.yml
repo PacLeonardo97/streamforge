@@ -1,10 +1,13 @@
 name: CI
+
 on:
   push:
   pull_request:
   workflow_call:
+
 permissions:
   contents: read
+
 jobs:
   media:
     strategy:
@@ -13,52 +16,160 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+
           - runner: macos-15
             target: aarch64-apple-darwin
+
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
+
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+
     env:
-      RUSTFLAGS: -D warnings
-      RUSTDOCFLAGS: -D warnings
+      RUSTFLAGS: "-D warnings"
+      RUSTDOCFLAGS: "-D warnings"
+
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install media and native dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg libssl-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libssl-dev pkg-config
+
       - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
         run: brew install ffmpeg
+
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg --no-progress -y
+
       - name: Install pinned Rust
         shell: bash
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+        run: |
+          rustup toolchain install 1.100.1 \
+            --profile minimal \
+            --component rustfmt \
+            --component clippy
+
+          rustup default 1.100.1
+
       - name: Verify native platform and media tools
         shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
         run: |
-          PYTHON=$(command -v python3 || command -v python)
           rustc -vV
           cargo --version
-          "$PYTHON" -c "import os, platform, subprocess; print(f'os={platform.system()} release={platform.release()} arch={platform.machine()} cpus={os.cpu_count()}'); assert 'host: ${{ matrix.target }}' in subprocess.check_output(['rustc', '-vV'], text=True)"
+          python --version
           ffmpeg -version
           ffprobe -version
-          "$PYTHON" -c "import subprocess
-encoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders'], text=True)
-decoders = subprocess.check_output(['ffmpeg', '-hide_banner', '-decoders'], text=True)
-for codec in ['libopus', 'libvpx', 'libx264', 'aac', 'pcm_s16le']:
-    assert codec in encoders, f'missing required encoder: {codec}'
-for codec in ['opus', 'vp8', 'h264', 'aac', 'pcm_s16le']:
-    assert codec in decoders, f'missing required decoder: {codec}'
-print('Verified required FFmpeg encoders and decoders')"
+
+          python - <<'PY'
+          import os
+          import platform
+          import subprocess
+
+          print(f"OS: {platform.system()}")
+          print(f"Release: {platform.release()}")
+          print(f"Architecture: {platform.machine()}")
+          print(f"CPU count: {os.cpu_count()}")
+
+          expected = os.environ["EXPECTED_TARGET"]
+
+          rust_info = subprocess.check_output(
+              ["rustc", "-vV"],
+              text=True,
+          )
+
+          actual = next(
+              (
+                  line.removeprefix("host: ").strip()
+                  for line in rust_info.splitlines()
+                  if line.startswith("host: ")
+              ),
+              None,
+          )
+
+          assert actual == expected, (
+              f"Expected Rust target {expected}, got {actual}"
+          )
+
+          print(f"Verified Rust target: {expected}")
+          PY
+
+      - name: Verify required FFmpeg codecs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import subprocess
+
+          def get_codecs(option):
+              output = subprocess.check_output(
+                  ["ffmpeg", "-hide_banner", option],
+                  text=True,
+              )
+
+              return {
+                  parts[1]
+                  for line in output.splitlines()
+                  if len(parts := line.split()) >= 2
+              }
+
+          encoders = get_codecs("-encoders")
+          decoders = get_codecs("-decoders")
+
+          required_encoders = {
+              "libopus",
+              "libvpx",
+              "libx264",
+              "aac",
+              "pcm_s16le",
+          }
+
+          required_decoders = {
+              "opus",
+              "vp8",
+              "h264",
+              "aac",
+              "pcm_s16le",
+          }
+
+          missing_encoders = required_encoders - encoders
+          missing_decoders = required_decoders - decoders
+
+          assert not missing_encoders, (
+              f"Missing FFmpeg encoders: {sorted(missing_encoders)}"
+          )
+
+          assert not missing_decoders, (
+              f"Missing FFmpeg decoders: {sorted(missing_decoders)}"
+          )
+
+          print("All required FFmpeg encoders verified")
+          print("All required FFmpeg decoders verified")
+          PY
+
       - name: Install security tools
-        run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.2
+        shell: bash
+        run: |
+          cargo install --locked cargo-audit@0.23.0
+          cargo install --locked cargo-deny@0.22.2
+
       - name: Quality gates
         shell: bash
         run: bash scripts/quality.sh
