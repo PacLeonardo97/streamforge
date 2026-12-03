@@ -1,6 +1,6 @@
 # Implementation status
 
-This is an executable initial implementation, not completion of milestones A–G.
+The existing toolkit has been consolidated into one MIT-licensed `streamforge-rs` package. This refactor preserves the initial implementation; it does not claim completion of the earlier runtime milestones A–G.
 
 | Area | Implemented | Remaining acceptance work |
 | --- | --- | --- |
@@ -9,8 +9,8 @@ This is an executable initial implementation, not completion of milestones A–G
 | FFmpeg | Unified probe, PNG thumbnails, remux/transcode, bounded PCM excerpts, typed codecs/containers, local-file seek/gain, direct VP8/Opus RTP, admission limits, pipe limits, timeout/cancellation/kill/reap | Progressive provider input, streamed PCM/encoded reader APIs, pause/resume playback controller, hardware execution validation and configurable fallback, codec profiles and broader media matrix |
 | RTP | Header/extension/padding validation, sequence/timestamp wrap and segment continuity, VP8 PictureID handling, shared-origin pacer | Loss/reorder buffering policy, sender-report A/V synchronization, more controlled-clock pacing tests and codec extensions |
 | WebRTC | VP8/Opus SDP offers/answers, candidates, STUN/TURN configuration, bounded viewers/queues/packet sizes, local receiver test, RTCP draining, disconnect and shutdown | Consumer feedback API/adaptation, retransmission, TURN live validation, reconnect/slow-consumer stress, broader negotiation cases |
-| Facade | Independent features, backend builder, open/probe/backend accessors, six compiling examples | Unified select/stream/playback-control orchestration and richer typed pipeline events |
-| Validation | Core/media/parser/local-seed/local-peer/E2E tests, mutation smoke, regression discovery enforcement, native CI definitions, release RTP microbenchmark | Coverage >=85% evidence, sustained RSS/CPU/disk/drift tests, sanitizer fuzz runs, cross-platform execution, hardware tests, passing security/license gates, successful workspace package verification |
+| Facade | One root package, independent module features plus full, backend builder, open/probe/backend accessors, six compiling examples | Unified select/stream/playback-control orchestration and richer typed pipeline events |
+| Validation | Core/media/parser/local-seed/local-peer/E2E tests, mutation smoke, regression discovery enforcement, native CI definitions, release RTP microbenchmark | Coverage >=85% evidence, sustained RSS/CPU/disk/drift tests, sanitizer fuzz runs, cross-platform execution, hardware tests, passing security gates, completed cross-platform release verification |
 
 The E2E test intentionally materializes HTTP media into an owned local file before
 probing/encoding. It validates cross-module delivery but does not prove progressive
@@ -23,7 +23,8 @@ StreamForge implementation to reproduce those reports against. Their headers
 record that blocker, and no reference red run or reference-application resolution
 is claimed. Implementation-time failures are not presented as user-reported bugs.
 
-No approval exception was added for the three advisories or the rejected MPL-2.0
-and CDLA-Permissive-2.0 dependencies. Dependency replacement/upgrades and owner
-licensing decisions remain release blockers. Other missing functionality in the
-table remains implementation work, not an external-access blocker.
+Original code is now MIT licensed. MPL-2.0 and CDLA-Permissive-2.0 dependency
+requirements were reviewed and their licenses/notices retained. No advisory ignore
+was added. Current security and package validation are in validation.md; publication
+remains blocked by unresolved transitive advisories. Existing runtime limitations in
+the table remain outside this structural refactor and are not silently claimed fixed.

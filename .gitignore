@@ -1,3 +1,7 @@
 /target/
 /fuzz/target/
 *.profraw
+
+__pycache__/
+/fuzz/corpus/
+/fuzz/artifacts/

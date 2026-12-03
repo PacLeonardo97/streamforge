@@ -1,7 +1,7 @@
 //! Download a selected local-seeded torrent file, then probe and transcode it.
 #[path = "support/download.rs"]
 mod download;
-use streamforge::{
+use streamforge_rs::{
     CancellationToken,
     ffmpeg::{AudioCodec, Config, Container, Encode, Ffmpeg, VideoCodec},
 };

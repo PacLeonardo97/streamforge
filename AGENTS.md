@@ -1,4 +1,4 @@
-# AGENTS.md — StreamForge
+# AGENTS.md — streamforge-rs
 
 ## Mission and scope
 Build a production-grade, asynchronous, modular Rust media streaming toolkit. Keep it independent of SoundBot, TeamSpeak, application databases, authentication, UI and application-specific signaling. All source code, comments, documentation, identifiers, errors and commits must be in English. User-facing conversation may be in the user's language.
@@ -11,12 +11,14 @@ Build a production-grade, asynchronous, modular Rust media streaming toolkit. Ke
 5. Report commands actually run, results, untested platforms, limitations and remaining risks. Never fabricate passing tests. Do not commit or push without authorization.
 
 ## Architecture
-- `streamforge-core`: typed errors, media source/metadata contracts, async reader/seek capabilities, cancellation, resource budgets, events and lifecycle. No dependency on implementation crates.
-- `streamforge-torrent`: magnet parsing, metadata, trackers, DHT, peer discovery, file selection, piece prioritization, bounded storage, HTTP Range and metrics using librqbit.
-- `streamforge-ffmpeg`: external FFmpeg/FFprobe process management, probing, thumbnails, transcoding, remuxing, hardware detection and fallback, PCM and encoded outputs.
-- `streamforge-rtp`: packet handling, sequence/timestamp continuity, pacing, VP8/Opus support and extensible codecs.
-- `streamforge-webrtc`: generic SDP/ICE/STUN/TURN, tracks, peer lifecycle, RTCP and bounded viewer fan-out; signaling transport remains consumer-owned.
-- `streamforge`: feature-gated facade and orchestration. No circular dependencies; keep dependency features minimal. Do not expose upstream implementation types unnecessarily.
+- One publishable package: `streamforge-rs`, Rust library identifier `streamforge_rs`, MIT licensed original code. Repository URL remains https://github.com/PacLeonardo97/streamforge.
+- `core`: always-available typed contracts, errors, async readers, cancellation, budgets, events and lifecycle. No dependencies on optional modules.
+- `http` (`http` feature): allowlisted/pinned HTTP(S) source provider. Sequential inputs remain explicitly modeled.
+- `torrent` (`torrent` feature): librqbit integration, metadata, readers, storage and `torrent::http` Range bridge. The bridge remains available without the root `http` feature.
+- `ffmpeg` (`ffmpeg` feature): external FFmpeg/FFprobe process management and media operations.
+- `rtp` (`rtp` feature): packet parsing, continuity and pacing.
+- `webrtc` (`webrtc` feature): generic peer publishing and lifecycle; signaling stays consumer-owned.
+- Root builders orchestrate enabled modules. `default = []`; `full` enables all five optional features. Backend dependencies must remain optional. No legacy internal packages or path dependencies.
 - Prefer typed configuration, explicit ownership, Tokio async I/O, bounded channels, structured tracing and cancellation tokens. No unsafe in project code unless explicitly approved and documented. No blocking I/O on async executor threads. Avoid panics in library runtime paths.
 - Public APIs must document errors, cancellation, ownership, seekability and resource limits. Use SemVer and ADRs for significant decisions.
 
@@ -25,7 +27,7 @@ Every user-reported bug requires a NEW dedicated regression test file, even if r
 
 Naming: `YYYYMMDD_HHMMSS_<lowerCamelCaseDescription>.rs`, using actual UTC time at file creation, e.g. `20261203_203045_ajusteRtcLag.rs`. Use a distinct timestamp for collisions. The description should be English for new tests (e.g. `20261203_203045_fixRtcLag.rs`); the Portuguese example illustrates the requested convention. Test function names remain snake_case.
 
-Store files under `tests/regression/` at workspace root. The facade crate must register a Cargo integration test target `regression` pointing to `../../tests/regression/mod.rs` (or an equivalent verified explicit target). Register every new file with `#[path = "20261203_203045_fixRtcLag.rs"] mod regression_20261203_203045_fix_rtc_lag;`. Never rely on Cargo automatically discovering nested test files. Add an automated check that every regression file is registered and executed; reject orphaned files, ignored regression tests and duplicate registrations. Lower-level crate tests may supplement but never replace the dedicated file.
+Store files under `tests/regression/` at repository root. The root package must register a Cargo integration test target `regression` pointing to `tests/regression/mod.rs` (or an equivalent verified explicit target). Register every new file with `#[path = "20261203_203045_fixRtcLag.rs"] mod regression_20261203_203045_fix_rtc_lag;`. Never rely on Cargo automatically discovering nested test files. Add an automated check that every regression file is registered and executed; reject orphaned files, ignored regression tests and duplicate registrations. Lower-level crate tests may supplement but never replace the dedicated file.
 
 Each regression records bug symptom, expected behavior, reproduction conditions and assertions. Prefer local fixtures, controlled clocks and local network peers. Assert behavior rather than implementation details. Run the targeted test, verify red before fix when feasible, then green after fix, then full suite. Keep regression files permanently; never weaken or delete tests to obtain green results without explicit approval. For live-only bugs, use deterministic fault injection plus separately documented live validation. Never embed copyrighted media, real credentials or third-party private magnets.
 
@@ -42,14 +44,14 @@ Each regression records bug symptom, expected behavior, reproduction conditions 
 Treat all input as untrusted. Enforce configurable budgets for RAM, temporary disk, peers, files, metadata, processes, connections, output queues and timeouts. Distinguish logical cache bytes from process RSS and physical disk use. Reject oversized chunks; account for allocation overhead where relevant. Enforce path containment, SSRF protections, DNS rebinding defenses, protocol allowlists and safe argument passing without shell interpolation. Respect private torrent restrictions; do not enable DHT for private torrents. Bind HTTP bridge to loopback by default, restrict access and validate ranges. Do not log secrets, tracker credentials or TURN credentials. Ensure shutdown cancels tasks, releases sockets, reaps children and removes owned temporary data. Do not delete user-owned files. Do not install a global TLS crypto provider silently in a library; document/configure provider selection.
 
 ## Quality gates
-Run from workspace root, with pinned toolchain and installed tools:
+Run from repository root, with pinned toolchain and installed tools:
 ```sh
 cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features --locked
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-targets --all-features --locked
-cargo test --workspace --doc --all-features --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+cargo check --all-targets --all-features --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
+cargo test --doc --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
 cargo audit
 cargo deny check
 ```
@@ -60,3 +62,10 @@ Use English Conventional Commits 1.0.0, imperative mood, no trailing period. Exa
 
 ## Definition of done
 All requested behavior implemented, applicable tests pass, each reported bug has its own registered regression file, documentation and examples match real APIs, resource/security implications reviewed, and actual validation results reported. No false claims of production readiness.
+
+## Controlled release
+Original project code is MIT licensed; third-party licenses remain separate.
+Use the existing `prod` environment and `CARGO_REGISTRY_TOKEN` secret unchanged.
+Only a manually dispatched `vX.Y.Z` tag on main ancestry may publish after required
+quality gates and environment approval. Never execute real cargo publication or
+create a public GitHub Release during implementation without explicit approval.

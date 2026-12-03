@@ -6,7 +6,7 @@ ARM64. Compiler: Rust 1.100.1. No claim is made about other hardware.
 Command:
 
 ```sh
-/usr/bin/time -l cargo bench -p streamforge-rtp --bench rtp --locked --offline
+/usr/bin/time -l cargo bench -p streamforge-rs --bench rtp --locked --offline
 ```
 
 Fixture: generated in memory, 1200-byte VP8 RTP packet, one million iterations

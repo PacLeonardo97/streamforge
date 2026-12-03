@@ -1,0 +1,411 @@
+//! Generic VP8/Opus publisher. Consumers transport SDP and ICE themselves.
+//! No global TLS provider is installed. Peers, queues and feedback are bounded.
+use crate::core::{CancellationToken, Error, Result};
+use bytes::Bytes;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinHandle,
+};
+use webrtc_backend::{
+    api::{APIBuilder, media_engine::MediaEngine},
+    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
+    peer_connection::{
+        RTCPeerConnection, configuration::RTCConfiguration,
+        sdp::session_description::RTCSessionDescription,
+    },
+    rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+    track::track_local::{
+        TrackLocal, TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP,
+    },
+};
+/// STUN/TURN settings. Deliberately not Debug to protect credentials.
+#[derive(Clone, Default)]
+pub struct IceServer {
+    /// Server URLs, with stun/stuns/turn/turns schemes.
+    pub urls: Vec<String>,
+    /// TURN username.
+    pub username: String,
+    /// TURN credential.
+    pub credential: String,
+}
+/// Publisher limits and transport policy.
+#[derive(Clone)]
+pub struct Config {
+    /// Maximum live/pending viewers.
+    pub viewers: usize,
+    /// Per-viewer outbound RTP packet slots.
+    pub queue_packets: usize,
+    /// Maximum RTP packet bytes.
+    pub packet_bytes: usize,
+    /// SDP, ICE gathering and per-write deadline.
+    pub timeout: Duration,
+    /// Signaling text byte limit.
+    pub signaling_bytes: usize,
+    /// Configured STUN/TURN servers; empty enables local peers only.
+    pub ice_servers: Vec<IceServer>,
+    /// Negotiated VP8 payload type.
+    pub video_payload_type: u8,
+    /// Negotiated Opus payload type.
+    pub audio_payload_type: u8,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            viewers: 8,
+            queue_packets: 64,
+            packet_bytes: 1500,
+            timeout: Duration::from_secs(10),
+            signaling_bytes: 64 * 1024,
+            ice_servers: Vec::new(),
+            video_payload_type: 96,
+            audio_payload_type: 111,
+        }
+    }
+}
+/// Media track carried by an RTP packet.
+#[derive(Clone, Copy)]
+pub enum Track {
+    /// VP8 at 90 kHz.
+    Video,
+    /// Opus at 48 kHz, stereo.
+    Audio,
+}
+struct Peer {
+    pc: Arc<RTCPeerConnection>,
+    tx: mpsc::Sender<(Track, Bytes)>,
+    cancel: CancellationToken,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    _permit: OwnedSemaphorePermit,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+/// Publisher owns all admitted peer connections. Call shutdown to close sockets
+/// and join feedback/writer tasks. Full queues disconnect slow viewers.
+pub struct Publisher {
+    config: Config,
+    permits: Arc<Semaphore>,
+    peers: Mutex<HashMap<u64, Arc<Peer>>>,
+    cancel: CancellationToken,
+}
+fn upstream<T>(result: webrtc_backend::error::Result<T>) -> Result<T> {
+    result.map_err(|_| Error::Provider("WebRTC operation failed".into()))
+}
+impl Publisher {
+    /// Validate bounded configuration. Construction performs no network I/O.
+    pub fn new(config: Config) -> Result<Self> {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(Error::Invalid(
+                "WebRTC requires an application-selected process TLS crypto provider".into(),
+            ));
+        }
+
+        if config.viewers == 0
+            || config.viewers > Semaphore::MAX_PERMITS
+            || config.queue_packets == 0
+            || config.queue_packets > Semaphore::MAX_PERMITS
+            || config.packet_bytes < 12
+            || config.signaling_bytes == 0
+            || config.timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(config.timeout)
+                .is_none()
+            || config.video_payload_type > 127
+            || config.audio_payload_type > 127
+            || config.video_payload_type == config.audio_payload_type
+        {
+            return Err(Error::Invalid("invalid WebRTC configuration".into()));
+        }
+        for server in &config.ice_servers {
+            for url in &server.urls {
+                if !["stun:", "stuns:", "turn:", "turns:"]
+                    .iter()
+                    .any(|scheme| url.starts_with(scheme))
+                {
+                    return Err(Error::Invalid("invalid ICE server scheme".into()));
+                }
+            }
+        }
+        Ok(Self {
+            permits: Arc::new(Semaphore::new(config.viewers)),
+            config,
+            peers: Mutex::new(HashMap::new()),
+            cancel: CancellationToken::new(),
+        })
+    }
+    /// Create an SDP offer with fully gathered ICE candidates. Errors close the
+    /// partial peer; duplicate viewer IDs are rejected. Pending offers consume slots.
+    pub async fn offer(&self, id: u64) -> Result<String> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Exhausted("WebRTC viewers"))?;
+        let mut peers = self.peers.lock().await;
+        if peers.contains_key(&id) {
+            return Err(Error::Invalid("duplicate viewer ID".into()));
+        }
+        let mut media = MediaEngine::default();
+        for (kind, mime, clock, channels, pt) in [
+            (
+                RTPCodecType::Video,
+                "video/VP8",
+                90000,
+                0,
+                self.config.video_payload_type,
+            ),
+            (
+                RTPCodecType::Audio,
+                "audio/opus",
+                48000,
+                2,
+                self.config.audio_payload_type,
+            ),
+        ] {
+            upstream(media.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: mime.into(),
+                        clock_rate: clock,
+                        channels,
+                        ..Default::default()
+                    },
+                    payload_type: pt,
+                    ..Default::default()
+                },
+                kind,
+            ))?;
+        }
+        let api = APIBuilder::new().with_media_engine(media).build();
+        let pc = Arc::new(upstream(
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers: self
+                    .config
+                    .ice_servers
+                    .iter()
+                    .map(|s| RTCIceServer {
+                        urls: s.urls.clone(),
+                        username: s.username.clone(),
+                        credential: s.credential.clone(),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .await,
+        )?);
+        let cancel = self.cancel.child_token();
+        let setup = async {
+            let mut tracks = Vec::new();
+            let mut senders = Vec::new();
+            for (mime, clock, channels, name) in [
+                ("video/VP8", 90000, 0, "video"),
+                ("audio/opus", 48000, 2, "audio"),
+            ] {
+                let track = Arc::new(TrackLocalStaticRTP::new(
+                    RTCRtpCodecCapability {
+                        mime_type: mime.into(),
+                        clock_rate: clock,
+                        channels,
+                        ..Default::default()
+                    },
+                    name.into(),
+                    "streamforge".into(),
+                ));
+                let sender = upstream(
+                    pc.add_track(track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+                        .await,
+                )?;
+                senders.push(sender);
+                tracks.push(track);
+            }
+            let mut gathering = pc.gathering_complete_promise().await;
+            let offer = upstream(pc.create_offer(None).await)?;
+            upstream(pc.set_local_description(offer).await)?;
+            let _ = gathering.recv().await;
+            if pc.ice_gathering_state()
+                != webrtc_backend::ice_transport::ice_gathering_state::RTCIceGatheringState::Complete
+            {
+                return Err(Error::Provider("ICE gathering incomplete".into()));
+            }
+            let sdp = pc.local_description().await.ok_or(Error::Task)?.sdp;
+            if sdp.len() > self.config.signaling_bytes {
+                return Err(Error::Exhausted("SDP bytes"));
+            }
+            Ok((sdp, tracks, senders))
+        };
+        let result = tokio::select! {biased;()=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(self.config.timeout,setup)=>r.map_err(|_|Error::Timeout).and_then(|r|r)};
+        let (sdp, tracks, senders) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = pc.close().await;
+                return Err(e);
+            }
+        };
+        let (tx, mut rx) = mpsc::channel::<(Track, Bytes)>(self.config.queue_packets);
+        let worker_cancel = cancel.clone();
+        let timeout = self.config.timeout;
+        let worker_pc = pc.clone();
+        let mut tasks = vec![tokio::spawn(async move {
+            loop {
+                let item =
+                    tokio::select! {biased;()=worker_cancel.cancelled()=>break,p=rx.recv()=>p};
+                let Some((kind, bytes)) = item else {
+                    break;
+                };
+                let index = match kind {
+                    Track::Video => 0,
+                    Track::Audio => 1,
+                };
+                let result = tokio::select! {biased;()=worker_cancel.cancelled()=>break,r=tokio::time::timeout(timeout,tracks[index].write(&bytes))=>r};
+                if !matches!(result, Ok(Ok(_))) {
+                    worker_cancel.cancel();
+                    break;
+                }
+            }
+            let _ = worker_pc.close().await;
+        })];
+        for sender in senders {
+            let token = cancel.clone();
+            tasks.push(tokio::spawn(async move {loop{tokio::select!{biased;()=token.cancelled()=>break,r=sender.read_rtcp()=>{if r.is_err(){break;}}}}}));
+        }
+        peers.insert(
+            id,
+            Arc::new(Peer {
+                pc,
+                tx,
+                cancel,
+                tasks: Mutex::new(tasks),
+                _permit: permit,
+            }),
+        );
+        Ok(sdp)
+    }
+    /// Apply a consumer-transported SDP answer. Text is bounded; errors are explicit.
+    pub async fn answer(&self, id: u64, sdp: String) -> Result<()> {
+        if sdp.len() > self.config.signaling_bytes {
+            return Err(Error::Exhausted("SDP bytes"));
+        }
+        let peer = self.peer(id).await?;
+        let answer = upstream(RTCSessionDescription::answer(sdp))?;
+        crate::core::bounded(&peer.cancel, self.config.timeout, async {
+            upstream(peer.pc.set_remote_description(answer).await)
+        })
+        .await
+    }
+    /// Add a trickle ICE candidate. Fully gathered offers also work without trickle.
+    pub async fn candidate(
+        &self,
+        id: u64,
+        candidate: String,
+        mid: Option<String>,
+        line: Option<u16>,
+    ) -> Result<()> {
+        if candidate.len() + mid.as_ref().map_or(0, String::len) > self.config.signaling_bytes {
+            return Err(Error::Exhausted("ICE bytes"));
+        }
+        let peer = self.peer(id).await?;
+        crate::core::bounded(&peer.cancel, self.config.timeout, async {
+            upstream(
+                peer.pc
+                    .add_ice_candidate(RTCIceCandidateInit {
+                        candidate,
+                        sdp_mid: mid,
+                        sdp_mline_index: line,
+                        username_fragment: None,
+                    })
+                    .await,
+            )
+        })
+        .await
+    }
+    async fn peer(&self, id: u64) -> Result<Arc<Peer>> {
+        self.peers
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::Invalid("unknown viewer".into()))
+    }
+    /// Fan out an RTP packet without waiting for network writes. Overfull or dead
+    /// viewers are disconnected and removed; return the number of admitted deliveries.
+    pub async fn send(&self, track: Track, packet: &[u8]) -> Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if packet.len() > self.config.packet_bytes {
+            return Err(Error::Exhausted("RTP packet bytes"));
+        }
+        if packet.len() < 12 || packet[0] >> 6 != 2 {
+            return Err(Error::Invalid("invalid RTP header".into()));
+        }
+        let data = Bytes::copy_from_slice(packet);
+        let mut dead = Vec::new();
+        let mut count = 0;
+        {
+            let peers = self.peers.lock().await;
+            for (id, peer) in peers.iter() {
+                if peer.cancel.is_cancelled() || peer.tx.try_send((track, data.clone())).is_err() {
+                    dead.push(*id);
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        for id in dead {
+            self.remove(id).await?;
+        }
+        Ok(count)
+    }
+    /// Number of admitted viewers, including peers awaiting an answer.
+    pub async fn viewers(&self) -> usize {
+        self.peers.lock().await.len()
+    }
+    /// Disconnect one viewer and join its tasks. Unknown IDs are idempotent.
+    pub async fn remove(&self, id: u64) -> Result<()> {
+        let peer = self.peers.lock().await.remove(&id);
+        if let Some(peer) = peer {
+            peer.cancel.cancel();
+            let result = upstream(peer.pc.close().await);
+            for task in peer.tasks.lock().await.drain(..) {
+                task.await.map_err(|_| Error::Task)?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+    /// Cancel admission, close every peer, and await all tasks.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.cancel.cancel();
+        let ids: Vec<_> = self.peers.lock().await.keys().copied().collect();
+        let mut error = None;
+        for id in ids {
+            if let Err(e) = self.remove(id).await
+                && error.is_none()
+            {
+                error = Some(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Explicitly select ring as the process-wide Rustls provider. Call this from
+/// application startup, before any TLS users. This is a global mutation requested
+/// by the caller; publisher construction never calls it. Returns an error if any
+/// provider was previously selected, including by another library.
+pub fn install_ring_crypto_provider() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| Error::Invalid("a process TLS crypto provider was already selected".into()))
+}

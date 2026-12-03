@@ -3,10 +3,10 @@
 Status: accepted for implementation. Date: 2026-12-03.
 
 Implement independently after reference inspection. Do not copy reference code.
-Publication remains disabled pending owner license approval and dependency review.
+Original project code is MIT licensed. Publication requires explicit owner approval and passing dependency review.
 
 Core owns provider-independent contracts and has no implementation dependencies.
-The facade depends on optional implementation crates. Providers return explicit
+ADR 0004 consolidates implementations into optional modules of one package. Providers return explicit
 seekable or sequential readers; seeking a sequential input is an error. Cancellation
 is cooperative and inherited through child tokens. Explicit asynchronous shutdown
 joins owned tasks and reaps subprocesses; Drop requests cancellation as a fallback.

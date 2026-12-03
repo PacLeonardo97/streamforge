@@ -36,7 +36,7 @@ for filename, module in entries:
     expected.update(f"{module}::{test}" for test in tests)
 if errors:
     sys.exit("\n".join(errors))
-command = ["cargo", "test", "-p", "streamforge", "--test", "regression", "--all-features", "--locked"]
+command = ["cargo", "test", "-p", "streamforge-rs", "--test", "regression", "--all-features", "--locked"]
 listed = subprocess.run(command + ["--", "--list"], cwd=root, text=True, capture_output=True, check=True)
 actual = {line.removesuffix(": test") for line in listed.stdout.splitlines() if line.endswith(": test")}
 if actual != expected:

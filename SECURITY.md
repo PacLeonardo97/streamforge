@@ -1,14 +1,19 @@
 # Security
 
-StreamForge is under implementation and has known dependency audit failures.
-It is not ready for production or hostile multi-tenant deployments. No security
-maintenance or supported release series has been established.
+streamforge-rs is under development. Previously recorded transitive dependency
+advisories are enforced by cargo-audit/cargo-deny; current findings and exact
+commands are in docs/validation.md and docs/security. It is not ready for hostile
+multi-tenant production deployments. MIT licensing is not a security guarantee.
 
 Report vulnerabilities privately to the repository owner through an available
-private security advisory channel. Do not post credentials, private magnets,
-tracker tokens, TURN passwords or copyrighted media in public reports. No contact
-address is invented here; the owner must establish a disclosure contact before
-publication.
+GitHub private vulnerability report channel. Do not post credentials, tracker tokens,
+private magnets, TURN passwords or copyrighted media. The owner must confirm a
+supported disclosure contact before publishing a maintenance policy.
 
-See docs/security/threat-model.md, audit.json, deny.json and docs/validation.md.
-No advisory or license rejection is waived by this document.
+The release workflow is manual and uses only the existing prod environment and
+CARGO_REGISTRY_TOKEN secret. Required reviewers with self-review prevention must be
+configured by the owner. The workflow never changes those settings and fails closed
+when protection checks, version/tag validation, audits or packaging fail.
+
+No real publication or public GitHub Release is authorized by the presence of a
+token. See docs/releasing.md and docs/security/threat-model.md.

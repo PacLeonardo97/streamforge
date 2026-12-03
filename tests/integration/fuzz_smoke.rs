@@ -1,5 +1,5 @@
 //! Deterministic parser mutation smoke test, complementary to libFuzzer targets.
-use streamforge::{
+use streamforge_rs::{
     rtp::{Codec, Continuity, Packet},
     torrent::http::parse_range,
 };

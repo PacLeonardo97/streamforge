@@ -3619,81 +3619,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "streamforge"
+name = "streamforge-rs"
 version = "0.1.0"
 dependencies = [
- "librqbit",
- "serde_json",
- "streamforge-core",
- "streamforge-ffmpeg",
- "streamforge-rtp",
- "streamforge-torrent",
- "streamforge-webrtc",
- "tempfile",
- "tokio",
- "url",
- "webrtc",
-]
-
-[[package]]
-name = "streamforge-core"
-version = "0.1.0"
-dependencies = [
+ "anyhow",
+ "bytes",
  "futures-util",
+ "librqbit",
+ "librqbit-core",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
-]
-
-[[package]]
-name = "streamforge-ffmpeg"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "streamforge-core",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "streamforge-rtp"
-version = "0.1.0"
-dependencies = [
- "streamforge-core",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "streamforge-torrent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "librqbit",
- "librqbit-core",
- "streamforge-core",
- "tempfile",
- "tokio",
- "url",
  "uuid",
-]
-
-[[package]]
-name = "streamforge-webrtc"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "rustls",
- "streamforge-core",
- "tempfile",
- "tokio",
  "webrtc",
 ]
 

@@ -8,10 +8,7 @@ records observations, not completed StreamForge capabilities.
 Reference: https://github.com/PacLeonardo97/pentelho-soundbar
 
 Files were read through the connected GitHub integration. The backend manifest
-declares `license = "UNLICENSED"` and `publish = false`. Source reuse under
-MIT OR Apache-2.0 requires an explicit owner authorization. That authorization
-has been requested and has not yet been received. No reference source was
-copied into this workspace. The proposed StreamForge license is not approved.
+declares `license = "UNLICENSED"` and `publish = false`. Reference source has not been copied. The independent original implementation is now MIT licensed by explicit owner instruction. This does not relicense the reference backend.
 
 The following are the blob hashes returned by the integration on inspection;
 they identify individual files, not a verified atomic repository snapshot.
@@ -104,8 +101,8 @@ There were no existing ADRs, Cargo manifests, tests or implementation to retain.
 
 ## Outstanding decisions and verification
 
-1. Owner authorization for source adaptation versus independent implementation,
-   and approval of the proposed project license.
+1. Preserve the independent implementation and separate third-party licensing.
+   Original project MIT licensing was explicitly approved during consolidation.
 2. Inspect a pinned reference commit and its lockfile before choosing resolved
    dependencies or adapting any authorized code.
 3. Verify private-torrent discovery handling, metadata allocation limits,

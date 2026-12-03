@@ -1,6 +1,6 @@
 //! Serve one selected file from bounded torrent RAM storage on loopback.
 use std::{sync::Arc, time::Duration};
-use streamforge::{
+use streamforge_rs::{
     CancellationToken,
     torrent::{
         Config, Engine,

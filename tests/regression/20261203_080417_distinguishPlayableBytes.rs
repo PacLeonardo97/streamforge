@@ -6,7 +6,7 @@
 //! Reproduction blocker: there was no previous StreamForge implementation to run
 //! red. The UNLICENSED reference was inspected but not copied/executed. This is an
 //! independent deterministic contract test, not a claim of fixing that application.
-use streamforge::{
+use streamforge_rs::{
     CancellationToken, Reader,
     torrent::{Config, Engine},
 };

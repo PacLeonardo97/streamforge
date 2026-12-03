@@ -10,17 +10,17 @@ Run from the workspace root unless another manifest is shown:
 
 ```sh
 cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features --locked --offline
-cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
-cargo test --workspace --all-targets --all-features --locked --offline
-cargo test --workspace --doc --all-features --locked --offline
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked --offline
+cargo check --all-targets --all-features --locked --offline
+cargo clippy --all-targets --all-features --locked --offline -- -D warnings
+cargo test --all-targets --all-features --locked --offline
+cargo test --doc --all-features --locked --offline
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked --offline
 python3 scripts/check-regressions.py
 bash scripts/feature-matrix.sh
-cargo tree -p streamforge --no-default-features --edges normal --locked --offline
+cargo tree -p streamforge-rs --no-default-features --edges normal --locked --offline
 cargo check --manifest-path fuzz/Cargo.toml --offline
 cargo run --manifest-path fuzz/Cargo.toml --locked --offline --bin packet_and_range -- -runs=10000 -max_len=2048
-/usr/bin/time -l cargo bench -p streamforge-rtp --bench rtp --locked --offline
+/usr/bin/time -l cargo bench -p streamforge-rs --bench rtp --locked --offline
 ```
 
 The workspace suite passed **29 tests**, with zero failures and zero ignored tests
@@ -100,7 +100,7 @@ The initial wildcard errors on local workspace path dependencies were corrected
 by adding explicit versions. Project license approval remains separately pending.
 
 ```sh
-cargo package --workspace --allow-dirty --locked --offline
+cargo package --allow-dirty --locked --offline
 ```
 
 Workspace package verification failed: FFmpeg's package could not resolve the

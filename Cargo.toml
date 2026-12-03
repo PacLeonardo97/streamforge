@@ -1,32 +1,136 @@
-[workspace]
-resolver = "3"
-members = ["crates/streamforge-core", "crates/streamforge-torrent", "crates/streamforge-ffmpeg", "crates/streamforge-rtp", "crates/streamforge-webrtc", "crates/streamforge"]
-
-[workspace.package]
+[package]
+name = "streamforge-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-publish = false
+license = "MIT"
+authors = ["Leonardo Pacheco"]
+repository = "https://github.com/PacLeonardo97/streamforge"
+documentation = "https://docs.rs/streamforge-rs"
+readme = "README.md"
+description = "Asynchronous Rust media streaming toolkit"
+keywords = ["streaming", "media", "torrent", "ffmpeg", "webrtc"]
+categories = ["multimedia", "asynchronous", "network-programming"]
+include = ["src/**", "examples/**", "tests/**", "benches/**", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "licenses/**", "docs/**/*.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md"]
+autotests = false
+autoexamples = false
+autobenches = false
 
-[workspace.dependencies]
-streamforge-core = { path = "crates/streamforge-core", version = "=0.1.0" }
-streamforge-torrent = { path = "crates/streamforge-torrent", version = "=0.1.0" }
-streamforge-ffmpeg = { path = "crates/streamforge-ffmpeg", version = "=0.1.0" }
-streamforge-rtp = { path = "crates/streamforge-rtp", version = "=0.1.0" }
-streamforge-webrtc = { path = "crates/streamforge-webrtc", version = "=0.1.0" }
+[lib]
+name = "streamforge_rs"
+path = "src/lib.rs"
+
+[features]
+default = []
+http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util", "tokio/net", "tokio-util/io"]
+torrent = ["dep:librqbit", "dep:librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
+ffmpeg = ["dep:serde", "dep:serde_json", "tokio/process"]
+rtp = []
+webrtc = ["dep:webrtc-backend", "dep:bytes", "dep:rustls", "dep:serde_json"]
+full = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
+
+[dependencies]
 tokio = { version = "=1.54.1", features = ["fs", "io-util", "rt", "macros", "sync", "time"] }
-tokio-util = { version = "=0.7.20", features = ["rt", "io"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 thiserror = "=2.0.21"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-bytes = "1"
 url = "2"
-anyhow = "1"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "=0.7.1", optional = true }
+futures-util = { version = "0.3", optional = true }
+librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls", "disable-upload"], optional = true }
+librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-crypto-hash"], optional = true }
+anyhow = { version = "1", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+webrtc-backend = { package = "webrtc", version = "=0.14.0", optional = true }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["net", "process", "rt-multi-thread", "io-std"] }
 tempfile = "3"
 
-[workspace.lints.rust]
+[lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[test]]
+name = "regression"
+path = "tests/regression/mod.rs"
+
+[[test]]
+name = "pipeline_e2e"
+path = "tests/e2e/pipeline.rs"
+required-features = ["torrent", "ffmpeg", "rtp", "webrtc", "http"]
+
+[[test]]
+name = "fuzz_smoke"
+path = "tests/integration/fuzz_smoke.rs"
+required-features = ["rtp", "torrent"]
+
+[[example]]
+name = "local-to-rtp"
+path = "examples/local-to-rtp.rs"
+required-features = ["ffmpeg"]
+
+[[example]]
+name = "torrent-to-http"
+path = "examples/torrent-to-http.rs"
+required-features = ["torrent"]
+
+[[example]]
+name = "torrent-to-ffmpeg"
+path = "examples/torrent-to-ffmpeg.rs"
+required-features = ["torrent", "ffmpeg"]
+
+[[example]]
+name = "local-to-webrtc"
+path = "examples/local-to-webrtc.rs"
+required-features = ["ffmpeg", "rtp", "webrtc"]
+
+[[example]]
+name = "webrtc-broadcast"
+path = "examples/webrtc-broadcast.rs"
+required-features = ["ffmpeg", "rtp", "webrtc"]
+
+[[example]]
+name = "torrent-to-webrtc"
+path = "examples/torrent-to-webrtc.rs"
+required-features = ["torrent", "ffmpeg", "rtp", "webrtc"]
+
+[[test]]
+name = "core_contracts"
+path = "tests/integration/core_contracts.rs"
+
+[[test]]
+name = "http_source"
+path = "tests/integration/http_source.rs"
+required-features = ["http"]
+
+[[test]]
+name = "ffmpeg_media"
+path = "tests/integration/ffmpeg_media.rs"
+required-features = ["ffmpeg"]
+
+[[test]]
+name = "torrent_local_seed"
+path = "tests/integration/torrent_local_seed.rs"
+required-features = ["torrent"]
+
+[[test]]
+name = "webrtc_local_peer"
+path = "tests/integration/webrtc_local_peer.rs"
+required-features = ["webrtc"]
+
+[[bench]]
+name = "rtp"
+path = "benches/rtp.rs"
+harness = false
+required-features = ["rtp"]

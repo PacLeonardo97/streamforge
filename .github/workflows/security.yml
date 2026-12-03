@@ -15,4 +15,4 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.2
       - run: cargo audit
-      - run: cargo deny check
+      - run: cargo deny --all-features check

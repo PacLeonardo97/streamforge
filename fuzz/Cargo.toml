@@ -1,16 +1,16 @@
 [package]
-name = "streamforge-fuzz"
+name = "streamforge-rs-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "MIT"
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-streamforge-rtp = { path = "../crates/streamforge-rtp" }
-streamforge-torrent = { path = "../crates/streamforge-torrent" }
+streamforge-rs = { path = "..", features = ["rtp", "torrent"] }
 
 [[bin]]
 name = "packet_and_range"

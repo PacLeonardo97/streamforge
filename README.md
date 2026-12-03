@@ -1,67 +1,65 @@
-# StreamForge
+# streamforge-rs
 
-An independent Rust media toolkit under active implementation. Six crates contain
-working code, deterministic tests and compiling examples. This is **not a
-production-ready or release-complete implementation** of the project brief.
-See [implementation status](docs/implementation-status.md) for remaining work and
-[validation](docs/validation.md) for actual results and failed gates.
+An asynchronous Rust media streaming toolkit with independent, feature-gated
+modules in one MIT-licensed crate. The repository remains
+[PacLeonardo97/streamforge](https://github.com/PacLeonardo97/streamforge).
 
-Publication is disabled. MIT OR Apache-2.0 is proposed and awaits owner approval.
-No source from the UNLICENSED reference backend has been copied. No SoundBot
-repository has been modified.
+The implementation is under development and is **not production-ready**. Existing
+runtime limitations and dependency security findings are documented in
+[implementation status](docs/implementation-status.md) and
+[validation](docs/validation.md). A successful package dry run is not security approval.
 
-## Requirements
-
-Rust 1.100.1, Python 3 for regression discovery, and FFmpeg/FFprobe on PATH for
-media tests/examples. The real media tests require libvpx and libopus; missing
-executables or codecs cause failures. Unix process-reaping tests additionally use
-`/bin/sh`, `sleep`, `yes`, and `kill`. On Linux install the native TLS/build
-prerequisites required by the selected dependencies. FFmpeg is an external process,
-not bundled with the library; distributors must review their exact binary build.
+## Installation
 
 ```sh
-cargo test --workspace --all-targets --all-features --locked
-cargo run -p streamforge --features ffmpeg --example local-to-rtp -- input.webm 127.0.0.1:5004 127.0.0.1:5006
-cargo run -p streamforge --features torrent --example torrent-to-http -- generated.torrent 127.0.0.1:6881 0 60
+cargo add streamforge-rs
+cargo add streamforge-rs --features torrent,ffmpeg
+cargo add streamforge-rs --features webrtc
+cargo add streamforge-rs --features full
 ```
 
-The facade has no default backend features. Enable `http`, `torrent`, `ffmpeg`,
-`rtp`, or `webrtc` as needed. HTTP sources require an explicit resolved-address
-allowlist and are sequential. Local files and torrent files are byte-seekable.
+Version 0.1.0 is prepared locally; these registry commands become available only
+after an explicitly approved publication. For local development use a path
+pointing at this repository's root Cargo.toml.
+
+Default features are empty. `core` and root contract reexports are always available.
+
+| Feature / module | Responsibility |
+| --- | --- |
+| `http` | Sequential HTTP(S) sources with destination allowlists and DNS pinning |
+| `torrent` | librqbit metadata/readers, bounded whole-payload RAM storage, and `torrent::http` Range bridge |
+| `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, PCM excerpts, RTP output |
+| `rtp` | Packet validation, segment/VP8 continuity and pacing |
+| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE and peer lifecycle |
+| `full` | All five optional modules |
 
 ```rust,ignore
-let toolkit = streamforge::StreamForge::builder()
-    .ffmpeg(streamforge::ffmpeg::Config::default())?
+use streamforge_rs::{torrent, ffmpeg, webrtc}; // enable these features
+let toolkit = streamforge_rs::StreamForge::builder()
+    .ffmpeg(ffmpeg::Config::default())?
     .build();
 let metadata = toolkit.probe(path, &cancel).await?;
 ```
 
-See generated Rustdoc for fully typed API examples and [the API overview](docs/api/overview.md).
+[API overview](docs/api/overview.md),
+[Rustdoc](https://docs.rs/streamforge-rs),
+[architecture](docs/decisions/0004-single-publishable-package.md).
 
-## Current boundaries
+## Requirements and examples
 
-- Torrent storage reserves the whole payload in RAM; files larger than the shared
-  budget are rejected. Accounting does not bound total RSS. DHT and trackers are
-  opt-in; do not opt private magnets into public discovery. No disk cache exists.
-- FFmpeg APIs accept local regular files and restrict demuxers/protocols. VP8/Opus,
-  H.264/AAC, remuxing, thumbnails, bounded PCM excerpts and RTP emission are
-  implemented. Hardware support is an inventory only; no acceleration is claimed.
-- WebRTC supports VP8/Opus, bounded viewers and queues, complete SDP offers,
-  consumer-transported answers/candidates, and explicit shutdown. RTCP is drained;
-  feedback-driven adaptation and retransmission are not implemented.
-- Applications must explicitly select the process Rustls crypto provider before
-  WebRTC. `streamforge::webrtc::install_ring_crypto_provider()` is an optional,
-  explicitly named application-startup helper. Construction does not install one.
-- The torrent-to-media examples download a file before decoding. Progressive
-  torrent-to-FFmpeg playback and playback control remain outstanding.
+Development uses pinned Rust 1.100.1 (package MSRV 1.100) and Python 3.11+.
+Media tests/examples require real FFmpeg/FFprobe with libvpx, libopus and libx264;
+missing required binaries or encoders fail the tests. The library executes these
+programs externally and does not bundle them. Unix reaping tests also use the
+system shell, sleep, yes and kill. Hardware acceleration is not claimed.
 
-## Examples
+```sh
+cargo test --all-targets --all-features --locked
+cargo run --features ffmpeg --example local-to-rtp -- input.webm 127.0.0.1:5004 127.0.0.1:5006
+cargo run --features torrent --example torrent-to-http -- generated.torrent 127.0.0.1:6881 0 60
+```
 
-Each example is explicitly registered with its required Cargo features and prints
-usage on missing arguments. WebRTC examples exchange SDP as JSON string lines
-through stdin/stdout; the application transports those lines to the receiver.
-
-| Example | Features |
+| Registered example | Required features |
 | --- | --- |
 | `torrent-to-http` | torrent |
 | `torrent-to-ffmpeg` | torrent, ffmpeg |
@@ -70,17 +68,30 @@ through stdin/stdout; the application transports those lines to the receiver.
 | `local-to-webrtc` | ffmpeg, rtp, webrtc |
 | `webrtc-broadcast` | ffmpeg, rtp, webrtc |
 
-Torrent examples take a legal local seed's address and supplied `.torrent` file;
-no public media magnets are bundled. Output files use exclusive creation and are
-consumer-owned, including partial outputs after errors.
+Examples print usage without required arguments. Torrent examples use generated
+legal torrents and explicit local seeds. WebRTC examples exchange bounded SDP JSON
+lines through stdin/stdout; signaling transport and authentication remain consumer-owned.
+Applications must explicitly select the process TLS provider before WebRTC;
+`webrtc::install_ring_crypto_provider()` is an explicitly named startup helper.
+No constructor silently selects a process-wide provider.
 
-## Development
+Torrent storage currently admits the whole payload into a shared logical RAM budget,
+which does not bound total RSS. Public discovery is opt-in and must not be selected
+for private magnets. Torrent-to-media examples materialize a local file before
+decoding. Progressive playback, a unified playback controller, DHT persistence,
+hardware fallback validation and feedback-driven WebRTC adaptation remain incomplete.
 
-Run `bash scripts/quality.sh` with cargo-audit 0.23.0 and cargo-deny 0.22.2 installed.
-The security gates currently fail on recorded transitive advisories and license
-policy rejections. They are not bypassed. CI describes native Linux x86_64/ARM64,
-macOS ARM64 and Windows x86_64 jobs; only macOS ARM64 has been exercised locally.
+## Development and release
 
-[Contributing](CONTRIBUTING.md), [security](SECURITY.md),
-[architecture](docs/decisions/0001-ownership-and-boundaries.md),
-[SoundBot migration](docs/soundbot-migration.md).
+Run `bash scripts/quality.sh` with cargo-audit 0.23.0 and cargo-deny 0.22.2.
+The pipeline checks native Linux x86_64/ARM64, macOS ARM64 and Windows x86_64.
+Only actually executed platforms are reported in the validation record.
+
+Original code is [MIT licensed](LICENSE), Copyright (c) 2026 Leonardo Pacheco.
+[Third-party notices](THIRD_PARTY_NOTICES.md) preserve dependency licensing;
+third-party code and external FFmpeg builds do not become MIT licensed.
+
+Releases require explicit approval, a manual matching tag dispatch, complete
+quality gates, the existing `prod` environment and existing `CARGO_REGISTRY_TOKEN`
+secret. See the [release guide](docs/releasing.md) for reviewer configuration and the
+first approved 0.1.0 release. No real publication is performed during this refactor.

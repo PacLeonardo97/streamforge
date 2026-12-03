@@ -1,5 +1,5 @@
 use std::{path::Path, sync::Arc};
-use streamforge::{
+use streamforge_rs::{
     CancellationToken,
     ffmpeg::{Config, Ffmpeg, RtpEncode, RtpTarget},
     rtp::{Codec, Continuity},
@@ -7,7 +7,7 @@ use streamforge::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 pub async fn broadcast(input: &Path, viewers: u64) -> Result<(), Box<dyn std::error::Error>> {
-    streamforge::webrtc::install_ring_crypto_provider()?;
+    streamforge_rs::webrtc::install_ring_crypto_provider()?;
     let publisher = Arc::new(Publisher::new(PeerConfig::default())?);
     if viewers == 0 || viewers > 8 {
         return Err("viewer count must be in 1..=8".into());
@@ -58,7 +58,7 @@ pub async fn broadcast(input: &Path, viewers: u64) -> Result<(), Box<dyn std::er
     ] {
         let publisher = publisher.clone();
         let cancel = cancel.clone();
-        tasks.push(tokio::spawn(async move{let mut continuity=Continuity::new(codec,step)?;let mut bytes=[0;1500];loop{let count=tokio::select!{biased;()=cancel.cancelled()=>break,count=socket.recv(&mut bytes)=>count?};continuity.rewrite(&mut bytes[..count])?;publisher.send(track,&bytes[..count]).await?;}Ok::<_,streamforge::Error>(())}));
+        tasks.push(tokio::spawn(async move{let mut continuity=Continuity::new(codec,step)?;let mut bytes=[0;1500];loop{let count=tokio::select!{biased;()=cancel.cancelled()=>break,count=socket.recv(&mut bytes)=>count?};continuity.rewrite(&mut bytes[..count])?;publisher.send(track,&bytes[..count]).await?;}Ok::<_,streamforge_rs::Error>(())}));
     }
     let result = Ffmpeg::new(Config::default())?
         .rtp(input, &options, &cancel)

@@ -1,9 +1,8 @@
 # API overview
 
-Use `StreamForge::builder()` to configure only needed backends. Default facade
-features are empty. The following configurations were checked locally: default,
-no-default, each individual backend feature, and all features. Arbitrary feature
-subsets have not yet all been exercised.
+Use `StreamForge::builder()` to configure only needed backends. Default package
+features are empty; `full` enables all five optional modules. The following configurations were checked locally: default,
+no-default, each individual backend feature, and all features. The feature-isolation script checks all 32 subsets and verifies disabled backend dependencies are absent.
 
 `SourceProvider::open` returns an owned `Reader::Seekable` or
 `Reader::Sequential` with explicit capabilities. `LocalProvider` never removes

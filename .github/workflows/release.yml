@@ -1,17 +1,86 @@
-name: Release review (no publication)
+name: Publish streamforge-rs
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable Cargo version (for example 0.1.0); select the matching vX.Y.Z tag'
+        required: true
+        type: string
+      confirm_publish:
+        description: 'Explicitly request publication after prod reviewer approval'
+        required: true
+        default: false
+        type: boolean
 permissions:
   contents: read
+concurrency:
+  group: crates-io-streamforge-rs
+  cancel-in-progress: false
 jobs:
-  review:
+  validate_ref:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Record package contents for review
-        run: cargo package --workspace --list --allow-dirty
-      - name: Owner approval remains required
-        run: echo 'Packages remain publish=false. License, name availability, dependencies and release approval require owner review.'
+      - name: Validate version, approved tag, registry and existing prod reviewers
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment
+  quality:
+    needs: validate_ref
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  publish:
+    needs: [validate_ref, quality]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: prod
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned toolchain and native build dependencies
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+      - name: Recheck release immediately before publication
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment
+      - name: Verify exactly one self-contained package and dry run
+        run: |
+          python3 scripts/check-package.py
+          cargo publish --dry-run --all-features --locked
+      - name: Publish exactly one crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --all-features --locked
+      - name: Create or associate the matching GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          tag="v${REQUESTED_VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "streamforge-rs $tag" --notes-file CHANGELOG.md
+          fi

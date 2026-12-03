@@ -17,8 +17,8 @@ queues, authentication, UI and TeamSpeak signaling.
 A local adapter can construct a process pool without any SoundBot types:
 
 ```rust,ignore
-let toolkit = streamforge::StreamForge::builder()
-    .ffmpeg(streamforge::ffmpeg::Config {
+let toolkit = streamforge_rs::StreamForge::builder()
+    .ffmpeg(streamforge_rs::ffmpeg::Config {
         ffmpeg: configured_ffmpeg_path,
         ffprobe: configured_ffprobe_path,
         processes: configured_process_limit,

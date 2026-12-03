@@ -6,7 +6,7 @@ use librqbit::{
     create_torrent, spawn_utils::BlockingSpawner,
 };
 use std::{sync::Arc, time::Duration};
-use streamforge::{
+use streamforge_rs::{
     CancellationToken, Reader, Source, SourceProvider,
     ffmpeg::{Config as MediaConfig, Ffmpeg, RtpEncode, RtpTarget},
     http::{Config as SourceConfig, HttpProvider},
@@ -17,7 +17,7 @@ use streamforge::{
     },
     webrtc::{Config as PeerConfig, Publisher, Track},
 };
-use webrtc::{
+use webrtc_backend::{
     api::{APIBuilder, media_engine::MediaEngine},
     peer_connection::{
         configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
@@ -26,7 +26,7 @@ use webrtc::{
 };
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generated_media_reaches_local_receiver_and_shuts_down() {
-    streamforge::webrtc::install_ring_crypto_provider().unwrap();
+    streamforge_rs::webrtc::install_ring_crypto_provider().unwrap();
     tokio::time::timeout(Duration::from_secs(40),async{
         let seed_dir=tempfile::tempdir().unwrap();let decoded_dir=tempfile::tempdir().unwrap();let original=seed_dir.path().join("generated.webm");
         let output=tokio::process::Command::new("ffmpeg").args(["-v","error","-nostdin","-f","lavfi","-i","testsrc2=size=64x48:rate=10","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","0.5","-c:v","libvpx","-c:a","libopus","-f","webm"]).arg(&original).output().await.expect("real FFmpeg required");assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));

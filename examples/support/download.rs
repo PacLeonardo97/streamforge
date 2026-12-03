@@ -1,5 +1,5 @@
 use std::{path::PathBuf, sync::Arc};
-use streamforge::{
+use streamforge_rs::{
     CancellationToken, Reader,
     torrent::{Config, Engine},
 };

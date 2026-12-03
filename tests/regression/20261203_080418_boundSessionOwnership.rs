@@ -5,7 +5,7 @@
 //! Reproduction blocker: StreamForge had no previous implementation at report time;
 //! no red baseline is claimed. Reference application code was not copied/executed.
 use std::time::Duration;
-use streamforge::{
+use streamforge_rs::{
     CancellationToken, Session,
     torrent::{Config, Engine},
 };

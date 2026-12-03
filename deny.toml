@@ -3,10 +3,10 @@ version = 2
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "CC0-1.0", "OpenSSL"]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "CC0-1.0", "OpenSSL", "MPL-2.0", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.93
-# Workspace packages are unpublished and await owner licensing approval.
-private = { ignore = true }
+# MPL-2.0 (option-ext) and CDLA-Permissive-2.0 (root certificate data)
+# were reviewed; see THIRD_PARTY_NOTICES.md and licenses/. No advisory ignores.
 
 [bans]
 multiple-versions = "warn"

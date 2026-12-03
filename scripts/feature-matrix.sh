@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cargo check -p streamforge --lib --no-default-features --locked
-cargo test -p streamforge --no-default-features --locked
-for feature in http torrent ffmpeg rtp webrtc; do
-  cargo check -p streamforge --lib --no-default-features --features "$feature" --locked
-  cargo test -p streamforge --no-default-features --features "$feature" --locked
+cargo check --lib --locked
+cargo test --locked
+cargo check --lib --no-default-features --locked
+cargo test --no-default-features --locked
+for feature in http torrent ffmpeg rtp webrtc full; do
+  cargo check --lib --no-default-features --features "$feature" --locked
+  cargo test --no-default-features --features "$feature" --locked
 done
-cargo check -p streamforge --all-targets --all-features --locked
+cargo check --all-targets --all-features --locked
+python3 scripts/check-feature-isolation.py

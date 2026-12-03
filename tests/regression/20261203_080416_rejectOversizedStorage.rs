@@ -7,7 +7,7 @@
 //! after independent initial implementation and does not claim a reference red run
 //! or resolution of the reference LRU implementation. Whole-payload admission is the
 //! deterministic replacement policy asserted here.
-use streamforge::{
+use streamforge_rs::{
     CancellationToken,
     torrent::{Config, Engine},
 };

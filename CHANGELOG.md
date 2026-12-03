@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Consolidate the original six-package layout into one MIT-licensed `streamforge-rs`
+  package, imported as `streamforge_rs`, with independent optional modules and `full`.
+- Preserve existing runtime behavior, tests, regressions, examples and fuzz targets.
+- Make archives self-contained and add fail-closed manual tagged releases using the
+  existing prod environment and CARGO_REGISTRY_TOKEN secret.
+- Preserve dependency attribution and review MPL-2.0/CDLA-Permissive-2.0 obligations.
+
+### Historical initial implementation
+
 - Add six independent crates with feature-gated facade configuration.
 - Add local and allowlisted sequential HTTP source contracts and resource owners.
 - Add librqbit-backed whole-payload RAM storage, seekable readers and HTTP ranges.

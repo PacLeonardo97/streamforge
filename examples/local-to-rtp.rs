@@ -1,5 +1,5 @@
 //! Send VP8/Opus RTP to explicitly supplied socket destinations.
-use streamforge::{
+use streamforge_rs::{
     CancellationToken,
     ffmpeg::{Config, Ffmpeg, RtpEncode, RtpTarget},
 };
