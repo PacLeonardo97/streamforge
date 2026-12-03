@@ -1,0 +1,217 @@
+    Blocking waiting for file lock on build directory
+    Checking tokio v1.54.1
+    Checking tokio-util v0.7.20
+    Checking streamforge-core v0.1.0 (<workspace>/crates/streamforge-core)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.29s
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.71s
+     Running unittests src/lib.rs (target/debug/build/streamforge/33635c424d797fd4/out/streamforge-33635c424d797fd4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/ef6cea4c1a924b29/out/regression-ef6cea4c1a924b29)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.53s; merged doctests compilation took 0.19s
+    Checking tokio v1.54.1
+    Checking hyper v1.13.0
+    Checking tokio-rustls v0.26.6
+    Checking tower v0.5.3
+    Checking tokio-util v0.7.20
+    Checking tower-http v0.6.11
+    Checking hyper-util v0.1.21
+    Checking hyper-rustls v0.27.10
+    Checking reqwest v0.13.5
+    Checking streamforge-core v0.1.0 (<workspace>/crates/streamforge-core)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.80s
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s
+     Running unittests src/lib.rs (target/debug/build/streamforge/4f9418eaed9078a5/out/streamforge-4f9418eaed9078a5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/7dbcf8be76a9a072/out/regression-7dbcf8be76a9a072)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.79s; merged doctests compilation took 0.24s
+    Checking tokio v1.54.1
+    Checking hyper v1.13.0
+    Checking tower v0.5.3
+    Checking tokio-util v0.7.20
+    Checking backon v1.7.0
+    Checking tokio-rustls v0.26.6
+    Checking leaky-bucket v1.1.3
+    Checking dontfrag v1.0.2
+    Checking tokio-socks v0.5.3
+    Checking async-compression v0.4.54
+    Checking tower-http v0.6.11
+    Checking librqbit-core v9.1.0
+    Checking tokio-stream v0.1.19
+    Checking streamforge-core v0.1.0 (<workspace>/crates/streamforge-core)
+    Checking hyper-util v0.1.21
+    Checking librqbit-peer-protocol v9.1.0
+    Checking axum v0.8.9
+    Checking hyper-rustls v0.27.10
+    Checking reqwest v0.13.5
+    Checking librqbit-dualstack-sockets v0.7.0
+    Checking axum-extra v0.12.6
+    Checking librqbit-utp v0.7.0
+    Checking librqbit-tracker-comms v9.1.0
+    Checking librqbit-lsd v9.1.0
+    Checking librqbit-dht v9.1.0
+    Checking librqbit-upnp v9.1.0
+    Checking librqbit v9.1.0
+    Checking streamforge-torrent v0.1.0 (<workspace>/crates/streamforge-torrent)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.61s
+   Compiling streamforge-torrent v0.1.0 (<workspace>/crates/streamforge-torrent)
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.99s
+     Running unittests src/lib.rs (target/debug/build/streamforge/4588a7d68651b4f4/out/streamforge-4588a7d68651b4f4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/cf1a9279e292082d/out/regression-cf1a9279e292082d)
+
+running 3 tests
+test regression_20261203_080418_bound_session_ownership::sessions_and_tasks_require_admission_and_release_on_shutdown ... ok
+test regression_20261203_080416_reject_oversized_storage::oversized_payload_is_rejected_without_retained_allocation ... ok
+test regression_20261203_080417_distinguish_playable_bytes::playable_interval_depends_on_reader_position ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.62s; merged doctests compilation took 0.29s
+    Checking tokio v1.54.1
+    Checking tokio-util v0.7.20
+    Checking streamforge-core v0.1.0 (<workspace>/crates/streamforge-core)
+    Checking streamforge-ffmpeg v0.1.0 (<workspace>/crates/streamforge-ffmpeg)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.79s
+   Compiling streamforge-ffmpeg v0.1.0 (<workspace>/crates/streamforge-ffmpeg)
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.81s
+     Running unittests src/lib.rs (target/debug/build/streamforge/c85da05f0fe6c6a1/out/streamforge-c85da05f0fe6c6a1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/38a9af449b3580d9/out/regression-38a9af449b3580d9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.52s; merged doctests compilation took 0.20s
+    Checking streamforge-rtp v0.1.0 (<workspace>/crates/streamforge-rtp)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.24s
+   Compiling streamforge-rtp v0.1.0 (<workspace>/crates/streamforge-rtp)
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+     Running unittests src/lib.rs (target/debug/build/streamforge/cc5a093ec5176df5/out/streamforge-cc5a093ec5176df5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/4789703f7e20be2c/out/regression-4789703f7e20be2c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.55s; merged doctests compilation took 0.20s
+    Checking tokio v1.54.1
+    Checking webrtc-util v0.12.0
+    Checking tokio-util v0.7.20
+    Checking streamforge-core v0.1.0 (<workspace>/crates/streamforge-core)
+    Checking rtp v0.14.0
+    Checking stun v0.9.0
+    Checking rtcp v0.14.0
+    Checking webrtc-sctp v0.13.0
+    Checking webrtc-mdns v0.10.0
+    Checking dtls v0.13.0
+    Checking turn v0.11.0
+    Checking webrtc-media v0.11.0
+    Checking webrtc-srtp v0.16.0
+    Checking interceptor v0.15.0
+    Checking webrtc-data v0.12.0
+    Checking webrtc-ice v0.14.0
+    Checking webrtc v0.14.0
+    Checking streamforge-webrtc v0.1.0 (<workspace>/crates/streamforge-webrtc)
+    Checking streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.39s
+   Compiling streamforge-webrtc v0.1.0 (<workspace>/crates/streamforge-webrtc)
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.03s
+     Running unittests src/lib.rs (target/debug/build/streamforge/12f249e4fdefe990/out/streamforge-12f249e4fdefe990)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/0c538d2a2be7ede3/out/regression-0c538d2a2be7ede3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests streamforge
+
+running 1 test
+test crates/streamforge/src/lib.rs - (line 3) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.60s; merged doctests compilation took 0.28s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s

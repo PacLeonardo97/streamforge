@@ -1,0 +1,17 @@
+name: Release review (no publication)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Record package contents for review
+        run: cargo package --workspace --list --allow-dirty
+      - name: Owner approval remains required
+        run: echo 'Packages remain publish=false. License, name availability, dependencies and release approval require owner review.'

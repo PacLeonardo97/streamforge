@@ -1,0 +1,23 @@
+[package]
+name = "streamforge-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+streamforge-rtp = { path = "../crates/streamforge-rtp" }
+streamforge-torrent = { path = "../crates/streamforge-torrent" }
+
+[[bin]]
+name = "packet_and_range"
+path = "fuzz_targets/packet_and_range.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

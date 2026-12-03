@@ -1,0 +1,157 @@
+   Compiling streamforge-ffmpeg v0.1.0 (<workspace>/crates/streamforge-ffmpeg)
+   Compiling streamforge-torrent v0.1.0 (<workspace>/crates/streamforge-torrent)
+   Compiling streamforge v0.1.0 (<workspace>/crates/streamforge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.12s
+     Running unittests src/lib.rs (target/debug/build/streamforge/09c7289d4b2ab4b1/out/streamforge-09c7289d4b2ab4b1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/integration/fuzz_smoke.rs (target/debug/build/streamforge/33867f87f3835dae/out/fuzz_smoke-33867f87f3835dae)
+
+running 1 test
+test mutated_packets_and_ranges_never_panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running ../../tests/e2e/pipeline.rs (target/debug/build/streamforge/0b8d28bb9d7ea277/out/pipeline_e2e-0b8d28bb9d7ea277)
+
+running 1 test
+test generated_media_reaches_local_receiver_and_shuts_down ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.46s
+
+     Running ../../tests/regression/mod.rs (target/debug/build/streamforge/e5e4be0656ae6ef1/out/regression-e5e4be0656ae6ef1)
+
+running 3 tests
+test regression_20261203_080416_reject_oversized_storage::oversized_payload_is_rejected_without_retained_allocation ... ok
+test regression_20261203_080417_distinguish_playable_bytes::playable_interval_depends_on_reader_position ... ok
+test regression_20261203_080418_bound_session_ownership::sessions_and_tasks_require_admission_and_release_on_shutdown ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+     Running unittests ../../examples/local-to-rtp.rs (target/debug/build/streamforge/6ea34b15a9f43557/out/local_to_rtp-6ea34b15a9f43557)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests ../../examples/local-to-webrtc.rs (target/debug/build/streamforge/d080bc924e2decb9/out/local_to_webrtc-d080bc924e2decb9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests ../../examples/torrent-to-ffmpeg.rs (target/debug/build/streamforge/2ef584cd779ccabf/out/torrent_to_ffmpeg-2ef584cd779ccabf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests ../../examples/torrent-to-http.rs (target/debug/build/streamforge/dbc0df1e0a20f09d/out/torrent_to_http-dbc0df1e0a20f09d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests ../../examples/torrent-to-webrtc.rs (target/debug/build/streamforge/9a2c5104e0e5eb84/out/torrent_to_webrtc-9a2c5104e0e5eb84)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests ../../examples/webrtc-broadcast.rs (target/debug/build/streamforge/a6aa2af672297d91/out/webrtc_broadcast-a6aa2af672297d91)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/streamforge-core/9c06216eb3d15d9a/out/streamforge_core-9c06216eb3d15d9a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contracts.rs (target/debug/build/streamforge-core/671b032fe3f920e6/out/contracts-671b032fe3f920e6)
+
+running 6 tests
+test reservations_bound_concurrent_admission_and_release_on_drop ... ok
+test oversized_deadlines_return_errors_without_panicking ... ok
+test shutdown_joins_workers_and_surfaces_errors ... ok
+test local_file_reader_seeks_and_preserves_user_file ... ok
+test event_backpressure_is_cancelled ... ok
+test deadlines_abort_unresponsive_work ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/http.rs (target/debug/build/streamforge-core/65ca5248dd50d85b/out/http-65ca5248dd50d85b)
+
+running 2 tests
+test pinned_http_streams_are_sequential_bounded_and_cancelled ... ok
+test unapproved_destinations_and_redirects_are_rejected ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/streamforge-ffmpeg/a571d3812aa1875b/out/streamforge_ffmpeg-a571d3812aa1875b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/media.rs (target/debug/build/streamforge-ffmpeg/c0a011139cdff8b3/out/media-c0a011139cdff8b3)
+
+running 7 tests
+test indirect_playlist_inputs_are_rejected ... ok
+test emits_real_vp8_and_opus_rtp ... ok
+test process_limits_missing_binary_timeout_and_cancellation ... ok
+test audio_only_and_invalid_media_are_explicit ... ok
+test h264_aac_and_stream_copy_use_real_containers ... ok
+test probes_audio_video_thumbnails_pcm_and_transcoding ... ok
+test cancelling_live_child_reaps_it_and_bounds_stderr ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running unittests src/lib.rs (target/debug/build/streamforge-rtp/9b24cfb1d11dc850/out/streamforge_rtp-9b24cfb1d11dc850)
+
+running 3 tests
+test tests::continuity_wraps_and_restarts_per_frame ... ok
+test tests::malformed_extensions_padding_and_vp8_are_rejected ... ok
+test tests::pacing_observes_cancellation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../benchmarks/rtp.rs (target/debug/build/streamforge-rtp/a0e452998b631316/out/rtp-a0e452998b631316)
+fixture=1200-byte VP8 RTP, iterations=1000000, profile=release, arch=aarch64, os=macos
+parse_ns_per_packet=13.26
+rewrite_ns_per_packet=153.94
+     Running unittests src/lib.rs (target/debug/build/streamforge-torrent/9ef88ff275dbe1b6/out/streamforge_torrent-9ef88ff275dbe1b6)
+
+running 4 tests
+test http::tests::ranges_cover_suffix_open_and_errors ... ok
+test tests::paths_are_portable ... ok
+test storage::tests::storage_transfer_invalidates_previous_owner_and_preserves_budget ... ok
+test tests::magnets_validate_hex_base32_and_conflicts ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/local_seed.rs (target/debug/build/streamforge-torrent/c6ea33b932605870/out/local_seed-c6ea33b932605870)
+
+running 1 test
+test seeded_bytes_seek_ranges_quota_and_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.03s
+
+     Running unittests src/lib.rs (target/debug/build/streamforge-webrtc/dba84eccab8dd4e9/out/streamforge_webrtc-dba84eccab8dd4e9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/local_peer.rs (target/debug/build/streamforge-webrtc/1bc772719d7407d8/out/local_peer-1bc772719d7407d8)
+
+running 1 test
+test local_receiver_gets_opus_and_viewer_limits_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

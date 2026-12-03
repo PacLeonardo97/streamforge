@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/streamforge-core", "crates/streamforge-torrent", "crates/streamforge-ffmpeg", "crates/streamforge-rtp", "crates/streamforge-webrtc", "crates/streamforge"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+streamforge-core = { path = "crates/streamforge-core", version = "=0.1.0" }
+streamforge-torrent = { path = "crates/streamforge-torrent", version = "=0.1.0" }
+streamforge-ffmpeg = { path = "crates/streamforge-ffmpeg", version = "=0.1.0" }
+streamforge-rtp = { path = "crates/streamforge-rtp", version = "=0.1.0" }
+streamforge-webrtc = { path = "crates/streamforge-webrtc", version = "=0.1.0" }
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "rt", "macros", "sync", "time"] }
+tokio-util = { version = "=0.7.20", features = ["rt", "io"] }
+thiserror = "=2.0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+url = "2"
+anyhow = "1"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,23 @@
+[package]
+name = "streamforge-torrent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Asynchronous media streaming torrent"
+
+[lints]
+workspace = true
+
+[dependencies]
+streamforge-core.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls", "disable-upload"] }
+anyhow.workspace = true
+url.workspace = true
+bytes.workspace = true
+librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true

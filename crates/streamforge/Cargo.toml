@@ -1,0 +1,77 @@
+[package]
+name = "streamforge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Asynchronous media streaming facade"
+
+[lints]
+workspace = true
+
+[dependencies]
+streamforge-core.workspace = true
+streamforge-torrent = { workspace = true, optional = true }
+streamforge-ffmpeg = { workspace = true, optional = true }
+streamforge-rtp = { workspace = true, optional = true }
+streamforge-webrtc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "io-std"] }
+url.workspace = true
+librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls", "disable-upload"] }
+webrtc = "=0.14.0"
+serde_json.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+http = ["streamforge-core/http"]
+torrent = ["dep:streamforge-torrent"]
+ffmpeg = ["dep:streamforge-ffmpeg"]
+rtp = ["dep:streamforge-rtp"]
+webrtc = ["dep:streamforge-webrtc"]
+
+[[test]]
+name = "regression"
+path = "../../tests/regression/mod.rs"
+
+[[example]]
+name = "local-to-rtp"
+path = "../../examples/local-to-rtp.rs"
+required-features = ["ffmpeg"]
+
+[[example]]
+name = "torrent-to-http"
+path = "../../examples/torrent-to-http.rs"
+required-features = ["torrent"]
+
+[[example]]
+name = "torrent-to-ffmpeg"
+path = "../../examples/torrent-to-ffmpeg.rs"
+required-features = ["torrent", "ffmpeg"]
+
+[[example]]
+name = "local-to-webrtc"
+path = "../../examples/local-to-webrtc.rs"
+required-features = ["ffmpeg", "rtp", "webrtc"]
+
+[[example]]
+name = "webrtc-broadcast"
+path = "../../examples/webrtc-broadcast.rs"
+required-features = ["ffmpeg", "rtp", "webrtc"]
+
+[[example]]
+name = "torrent-to-webrtc"
+path = "../../examples/torrent-to-webrtc.rs"
+required-features = ["torrent", "ffmpeg", "rtp", "webrtc"]
+
+[[test]]
+name = "pipeline_e2e"
+path = "../../tests/e2e/pipeline.rs"
+required-features = ["torrent", "ffmpeg", "rtp", "webrtc", "http"]
+
+[[test]]
+name = "fuzz_smoke"
+path = "../../tests/integration/fuzz_smoke.rs"
+required-features = ["rtp", "torrent"]

@@ -1,0 +1,105 @@
+streamforge v0.1.0 (/Users/pacheco/Desktop/streamforge/crates/streamforge)
+└── streamforge-core v0.1.0 (/Users/pacheco/Desktop/streamforge/crates/streamforge-core)
+    ├── thiserror v2.0.21
+    │   └── thiserror-impl v2.0.21 (proc-macro)
+    │       ├── proc-macro2 v1.0.107
+    │       │   └── unicode-ident v1.0.27
+    │       ├── quote v1.0.47
+    │       │   └── proc-macro2 v1.0.107 (*)
+    │       └── syn v3.0.10
+    │           ├── proc-macro2 v1.0.107 (*)
+    │           ├── quote v1.0.47 (*)
+    │           └── unicode-ident v1.0.27
+    ├── tokio v1.54.1
+    │   ├── bytes v1.12.2
+    │   ├── pin-project-lite v0.2.19
+    │   └── tokio-macros v2.7.2 (proc-macro)
+    │       ├── proc-macro2 v1.0.107 (*)
+    │       ├── quote v1.0.47 (*)
+    │       └── syn v3.0.10 (*)
+    ├── tokio-util v0.7.20
+    │   ├── bytes v1.12.2
+    │   ├── futures-core v0.3.34
+    │   ├── futures-sink v0.3.34
+    │   ├── futures-util v0.3.34
+    │   │   ├── futures-core v0.3.34
+    │   │   ├── futures-macro v0.3.34 (proc-macro)
+    │   │   │   ├── proc-macro2 v1.0.107 (*)
+    │   │   │   ├── quote v1.0.47 (*)
+    │   │   │   └── syn v3.0.10 (*)
+    │   │   ├── futures-task v0.3.34
+    │   │   ├── pin-project-lite v0.2.19
+    │   │   └── slab v0.4.12
+    │   ├── pin-project-lite v0.2.19
+    │   └── tokio v1.54.1 (*)
+    └── url v2.5.9
+        ├── form_urlencoded v1.2.3
+        │   └── percent-encoding v2.3.2
+        ├── idna v1.1.0
+        │   ├── idna_adapter v1.2.2
+        │   │   ├── icu_normalizer v2.4.0
+        │   │   │   ├── icu_collections v2.4.0
+        │   │   │   │   ├── displaydoc v0.2.7 (proc-macro)
+        │   │   │   │   │   ├── proc-macro2 v1.0.107 (*)
+        │   │   │   │   │   ├── quote v1.0.47 (*)
+        │   │   │   │   │   └── syn v3.0.10 (*)
+        │   │   │   │   ├── potential_utf v0.1.6
+        │   │   │   │   │   └── zerovec v0.11.9
+        │   │   │   │   │       ├── yoke v0.8.4
+        │   │   │   │   │       │   ├── stable_deref_trait v1.2.1
+        │   │   │   │   │       │   ├── yoke-derive v0.8.4 (proc-macro)
+        │   │   │   │   │       │   │   ├── proc-macro2 v1.0.107 (*)
+        │   │   │   │   │       │   │   ├── quote v1.0.47 (*)
+        │   │   │   │   │       │   │   ├── syn v3.0.10 (*)
+        │   │   │   │   │       │   │   └── synstructure v0.14.0
+        │   │   │   │   │       │   │       ├── proc-macro2 v1.0.107 (*)
+        │   │   │   │   │       │   │       ├── quote v1.0.47 (*)
+        │   │   │   │   │       │   │       └── syn v3.0.10 (*)
+        │   │   │   │   │       │   └── zerofrom v0.1.8
+        │   │   │   │   │       │       └── zerofrom-derive v0.1.8 (proc-macro)
+        │   │   │   │   │       │           ├── proc-macro2 v1.0.107 (*)
+        │   │   │   │   │       │           ├── quote v1.0.47 (*)
+        │   │   │   │   │       │           ├── syn v3.0.10 (*)
+        │   │   │   │   │       │           └── synstructure v0.14.0 (*)
+        │   │   │   │   │       ├── zerofrom v0.1.8 (*)
+        │   │   │   │   │       └── zerovec-derive v0.11.7 (proc-macro)
+        │   │   │   │   │           ├── proc-macro2 v1.0.107 (*)
+        │   │   │   │   │           ├── quote v1.0.47 (*)
+        │   │   │   │   │           └── syn v3.0.10 (*)
+        │   │   │   │   ├── utf8_iter v1.1.0
+        │   │   │   │   │   └── utf_types v1.0.0
+        │   │   │   │   ├── yoke v0.8.4 (*)
+        │   │   │   │   ├── zerofrom v0.1.8 (*)
+        │   │   │   │   └── zerovec v0.11.9 (*)
+        │   │   │   ├── icu_normalizer_data v2.4.0
+        │   │   │   ├── icu_provider v2.4.0
+        │   │   │   │   ├── displaydoc v0.2.7 (proc-macro) (*)
+        │   │   │   │   ├── icu_locale_core v2.4.0
+        │   │   │   │   │   ├── displaydoc v0.2.7 (proc-macro) (*)
+        │   │   │   │   │   ├── litemap v0.8.3
+        │   │   │   │   │   ├── tinystr v0.8.5
+        │   │   │   │   │   │   ├── displaydoc v0.2.7 (proc-macro) (*)
+        │   │   │   │   │   │   └── zerovec v0.11.9 (*)
+        │   │   │   │   │   ├── writeable v0.6.4
+        │   │   │   │   │   └── zerovec v0.11.9 (*)
+        │   │   │   │   ├── writeable v0.6.4
+        │   │   │   │   ├── yoke v0.8.4 (*)
+        │   │   │   │   ├── zerofrom v0.1.8 (*)
+        │   │   │   │   ├── zerotrie v0.2.5
+        │   │   │   │   │   ├── displaydoc v0.2.7 (proc-macro) (*)
+        │   │   │   │   │   ├── yoke v0.8.4 (*)
+        │   │   │   │   │   └── zerofrom v0.1.8 (*)
+        │   │   │   │   └── zerovec v0.11.9 (*)
+        │   │   │   ├── smallvec v1.16.6
+        │   │   │   └── zerovec v0.11.9 (*)
+        │   │   └── icu_properties v2.4.0
+        │   │       ├── displaydoc v0.2.7 (proc-macro) (*)
+        │   │       ├── icu_collections v2.4.0 (*)
+        │   │       ├── icu_locale_core v2.4.0 (*)
+        │   │       ├── icu_properties_data v2.4.0
+        │   │       ├── icu_provider v2.4.0 (*)
+        │   │       ├── zerotrie v0.2.5 (*)
+        │   │       └── zerovec v0.11.9 (*)
+        │   ├── smallvec v1.16.6
+        │   └── utf8_iter v1.1.0 (*)
+        └── percent-encoding v2.3.2
