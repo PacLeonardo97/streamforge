@@ -44,6 +44,11 @@ The primary runtime dependencies include Tokio (MIT), tokio-util (MIT), thiserro
 and webrtc (MIT OR Apache-2.0). This overview does not replace the transitive graph
 review, especially for target-specific native libraries and cryptographic code.
 
+The 2026-12-04 security update uses webrtc/DTLS 0.17.3 and crypto-bigint 0.7.11.
+The upgraded graph passes the existing license policy without new exceptions.
+Two vulnerability advisories remain blocking; see
+[the dependency investigation](docs/security/20261204-dependency-audit.md).
+
 FFmpeg/FFprobe are external executables and are not bundled. Their builds may have
 LGPL/GPL and codec-specific obligations; review the exact binaries you distribute.
 The development fuzz harness uses libfuzzer-sys under its own license.

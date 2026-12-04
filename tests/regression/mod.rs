@@ -17,6 +17,8 @@ mod regression_20261203_080418_bound_session_ownership;
 #[cfg(feature = "ffmpeg")]
 #[path = "20261203_091411_pcmCodecDelayAndDeterministicWav.rs"]
 mod regression_20261203_091411_pcm_codec_delay_and_deterministic_wav;
+#[path = "20261204_100018_rejectVulnerableCryptoGraph.rs"]
+mod regression_20261204_100018_reject_vulnerable_crypto_graph;
 
 #[cfg(feature = "ffmpeg")]
 #[path = "20261204_000213_rejectExistingConversionOutput.rs"]

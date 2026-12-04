@@ -1,0 +1,22 @@
+   Compiling streamforge-rs v0.1.0 (<repository>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.22s
+     Running tests/regression/mod.rs (target/debug/build/streamforge-rs/00b8dad128c71216/out/regression-00b8dad128c71216)
+
+running 1 test
+test regression_20261204_100018_reject_vulnerable_crypto_graph::crypto_bigint_resolves_to_a_patched_release ... FAILED
+
+failures:
+
+---- regression_20261204_100018_reject_vulnerable_crypto_graph::crypto_bigint_resolves_to_a_patched_release stdout ----
+
+thread 'regression_20261204_100018_reject_vulnerable_crypto_graph::crypto_bigint_resolves_to_a_patched_release' (18951425) panicked at tests/regression/20261204_100018_rejectVulnerableCryptoGraph.rs:31:9:
+RUSTSEC-2026-0387: vulnerable crypto-bigint 0.5.5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    regression_20261204_100018_reject_vulnerable_crypto_graph::crypto_bigint_resolves_to_a_patched_release
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test regression`

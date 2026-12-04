@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Upgrade the private WebRTC backend from 0.14.0 to 0.17.3, resolving
+  RUSTSEC-2026-0387 through crypto-bigint 0.7.11 without changing public APIs.
+  RUSTSEC-2026-0620 and RUSTSEC-2026-0293 remain upstream release blockers;
+  see docs/security/20261204-dependency-audit.md.
 - Fix conversion output protection independently of FFmpeg exit-status differences;
   reject existing entries and propagate filesystem errors, retain `-n`, and atomically
   publish staged output without replacement under concurrent creation.
