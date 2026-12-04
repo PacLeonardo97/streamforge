@@ -13,7 +13,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit},
 };
 
 /// Limits and executable paths. Clones copy configuration; Ffmpeg clones share admission.
@@ -23,7 +23,8 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     /// FFprobe executable.
     pub ffprobe: PathBuf,
-    /// Maximum time for each operation, including pipe draining.
+    /// Maximum subprocess runtime, including pipe draining. Admission and filesystem
+    /// preparation/publication/cleanup are outside this deadline.
     pub timeout: Duration,
     /// Maximum captured stdout bytes.
     pub stdout_bytes: usize,
@@ -95,7 +96,25 @@ impl Ffmpeg {
         args: &[OsString],
         cancel: &CancellationToken,
     ) -> Result<Output> {
-        let _permit = tokio::select! {biased;()=cancel.cancelled()=>return Err(Error::Cancelled),p=self.permits.acquire()=>p.map_err(|_|Error::Exhausted("process pool"))?};
+        let _permit = self.process_permit(cancel).await?;
+        self.run_admitted(program, args, cancel).await
+    }
+    async fn process_permit<'a>(
+        &'a self,
+        cancel: &CancellationToken,
+    ) -> Result<SemaphorePermit<'a>> {
+        tokio::select! { biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            permit = self.permits.acquire() => permit.map_err(|_| Error::Exhausted("process pool"))
+        }
+    }
+    // Caller retains a process permit through child reaping and owned-file cleanup.
+    async fn run_admitted(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        cancel: &CancellationToken,
+    ) -> Result<Output> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -178,9 +197,20 @@ impl Ffmpeg {
                 .collect(),
         })
     }
-    /// Transcode/remux a local file into a new consumer-owned output. Existing
-    /// output files are rejected by FFmpeg. Partial output remains on failure so
-    /// the library never deletes consumer data. Seek uses an input byte-seekable file.
+    /// Transcode/remux a local file and atomically publish a new output.
+    /// Existing entries (including dangling symlinks) return `Error::Io` with
+    /// `AlreadyExists`. Other filesystem errors propagate without being treated
+    /// as absence. FFmpeg retains `-n` and writes only to an owned staging directory.
+    /// A same-filesystem, no-replace hard link publishes the complete file, so a
+    /// concurrent creator is never overwritten. Filesystems without hard-link
+    /// support return an I/O error; no replacing fallback is attempted.
+    /// Failure or cooperative cancellation removes only owned staging data.
+    /// Cancellation racing with the final commit may leave a complete new output;
+    /// published destinations are never removed. Dropped futures request best-effort
+    /// background staging cleanup; await cancellation for completion guarantees.
+    /// The destination parent must remain a trusted, stable directory. Seek uses
+    /// an input byte-seekable file. Cleanup errors take precedence over an operation
+    /// error and can be returned after a successful commit.
     pub async fn convert(
         &self,
         input: &Path,
@@ -190,6 +220,21 @@ impl Ffmpeg {
     ) -> Result<()> {
         options.validate()?;
         let input = local_input(input).await?;
+        let output = absolute_output(output).await?;
+        ensure_destination_missing(&output).await?;
+        let _permit = self.process_permit(cancel).await?;
+        // A preceding operation can finish while admission is pending.
+        ensure_destination_missing(&output).await?;
+        let parent = output
+            .parent()
+            .ok_or_else(|| Error::Invalid("output needs a parent directory".into()))?;
+        let name = output
+            .file_name()
+            .ok_or_else(|| Error::Invalid("output needs a file name".into()))?;
+        let parent = tokio::fs::canonicalize(parent).await?;
+        let destination = parent.join(name);
+        let staging = StagedOutput::new(parent).await?;
+        let staged_file = staging.path().join("output");
         let mut args = words(&[
             "-hide_banner",
             "-v",
@@ -225,10 +270,30 @@ impl Ffmpeg {
             args.extend(words(&["-af", &format!("volume={volume}")]));
         }
         args.extend(words(&["-f", options.container.name()]));
-        args.push(absolute_output(output)?.into_os_string());
-        self.run(self.config.ffmpeg.as_os_str(), &args, cancel)
-            .await
-            .map(|_| ())
+        args.push(staged_file.clone().into_os_string());
+        let result = async {
+            self.run_admitted(self.config.ffmpeg.as_os_str(), &args, cancel)
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !tokio::fs::symlink_metadata(&staged_file)
+                .await?
+                .file_type()
+                .is_file()
+            {
+                return Err(Error::Invalid(
+                    "encoder output is not a regular file".into(),
+                ));
+            }
+            // Atomic no-replace publication, including against other processes.
+            // Never rename over, open for truncation, or remove the destination.
+            tokio::fs::hard_link(&staged_file, &destination).await?;
+            Ok(())
+        }
+        .await;
+        staging.close().await?;
+        result
     }
     /// Generate a single PNG thumbnail at a configured position, bounded in memory.
     pub async fn thumbnail(
@@ -366,11 +431,14 @@ async fn local_input(path: &Path) -> Result<PathBuf> {
     }
     Ok(p)
 }
-fn absolute_output(path: &Path) -> Result<PathBuf> {
+async fn absolute_output(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_owned())
     } else {
-        Ok(std::env::current_dir()?.join(path))
+        let directory = tokio::task::spawn_blocking(std::env::current_dir)
+            .await
+            .map_err(|_| Error::Task)??;
+        Ok(directory.join(path))
     }
 }
 /// Video encoder selection.
@@ -611,5 +679,68 @@ impl Ffmpeg {
         self.run(self.config.ffmpeg.as_os_str(), &args, cancel)
             .await
             .map(|_| ())
+    }
+}
+
+async fn ensure_destination_missing(path: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "conversion destination already exists",
+        )
+        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct StagedOutput {
+    directory: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
+impl StagedOutput {
+    async fn new(parent: PathBuf) -> Result<Self> {
+        let directory = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(".streamforge-rs-convert-")
+                .tempdir_in(parent)
+        })
+        .await
+        .map_err(|_| Error::Task)??;
+        let path = directory.path().to_owned();
+        Ok(Self {
+            directory: Some(directory),
+            path,
+        })
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    async fn close(mut self) -> Result<()> {
+        if let Some(directory) = self.directory.take() {
+            tokio::task::spawn_blocking(move || directory.close())
+                .await
+                .map_err(|_| Error::Task)??;
+        }
+        Ok(())
+    }
+}
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if let Some(directory) = self.directory.take() {
+            // Disable synchronous TempDir Drop before scheduling best-effort I/O.
+            let path = directory.keep();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(path);
+                });
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("streamforge-output-cleanup".into())
+                    .spawn(move || {
+                        let _ = std::fs::remove_dir_all(path);
+                    });
+            }
+        }
     }
 }

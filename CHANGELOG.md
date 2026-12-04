@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fix conversion output protection independently of FFmpeg exit-status differences;
+  reject existing entries and propagate filesystem errors, retain `-n`, and atomically
+  publish staged output without replacement under concurrent creation.
+- Preserve user-owned output on failure/cancellation and add permanent sequential,
+  concurrent, external-creator, filesystem-error and cleanup regressions.
+
+
 - Consolidate the original six-package layout into one MIT-licensed `streamforge-rs`
   package, imported as `streamforge_rs`, with independent optional modules and `full`.
 - Preserve existing runtime behavior, tests, regressions, examples and fuzz targets.

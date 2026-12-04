@@ -17,3 +17,7 @@ mod regression_20261203_080418_bound_session_ownership;
 #[cfg(feature = "ffmpeg")]
 #[path = "20261203_091411_pcmCodecDelayAndDeterministicWav.rs"]
 mod regression_20261203_091411_pcm_codec_delay_and_deterministic_wav;
+
+#[cfg(feature = "ffmpeg")]
+#[path = "20261204_000213_rejectExistingConversionOutput.rs"]
+mod regression_20261204_000213_reject_existing_conversion_output;

@@ -58,3 +58,26 @@ are deadline-bounded. Full per-viewer queues disconnect that viewer. Call `remov
 or `shutdown` to close peers and join writer/RTCP tasks. Transporting SDP/ICE,
 authentication and authorization belong to the application. RTCP draining does
 not currently provide NACK retransmission or PLI-driven keyframe requests.
+
+## Conversion destination ownership
+
+`Ffmpeg::convert` explicitly rejects an existing destination with `Error::Io` /
+`AlreadyExists`, including existing directories and dangling symlinks. Only a true
+NotFound result permits continuation; other filesystem errors propagate. It stages
+encoding in a private directory beside the destination, retains FFmpeg `-n`, and
+publishes the complete regular file with an atomic no-replace hard link. Concurrent
+callers and external creators cannot be overwritten. No target placeholder is created.
+The per-instance process permit also bounds active staging directories.
+
+Failure and cooperative cancellation clean only owned staging data. Destination
+files are never deleted. Callers must cancel the token and await the operation for
+joined cleanup; dropping a future schedules best-effort background cleanup. Commit
+can win a cancellation race, leaving a complete newly created output. Cleanup errors
+are surfaced (with precedence over operation errors), including after a successful
+commit, so an error does not invariably mean that the destination is absent.
+
+Hard-link support on the destination filesystem is required, and its parent must
+remain trusted/stable during the operation. Unsupported hard links return an I/O
+error with no unsafe replacing/copying fallback. Subprocess timeout does not cover
+filesystem preparation, publication or cleanup, and there is no output disk-byte
+quota. See [the bug validation record](../validation/20261204-existing-output.md) for reproduction and checks.

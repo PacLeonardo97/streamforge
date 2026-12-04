@@ -25,8 +25,10 @@ appropriate for an untrusted multi-tenant service.
 FFmpeg receives literal arguments without a shell, uses an input protocol and
 format allowlist, and captures bounded output. Playlist demuxers such as concat and
 HLS are excluded. Local regular input files and explicit output paths are still
-application-authorized filesystem capabilities. Output overwrite is disabled;
-partial outputs are retained as consumer-owned files. Output files currently have
+application-authorized filesystem capabilities. Conversion destinations are explicitly checked and atomically published without
+replacement from private same-filesystem staging. Failure/cancellation removes only
+owned staging, never the destination. Other explicitly consumer-owned download
+files retain their own lifecycle. Output files currently have
 no hard byte quota; process timeout is not a disk quota. RTP targets are explicit
 literal socket addresses. UDP provides neither delivery acknowledgement nor
 confidentiality; use the WebRTC transport when encrypted peer delivery is needed.

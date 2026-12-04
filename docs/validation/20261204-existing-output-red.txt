@@ -1,0 +1,22 @@
+   Compiling streamforge-rs v0.1.0 (<repository>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.37s
+     Running tests/regression/mod.rs (target/debug/build/streamforge-rs/ad5e963b4ad56298/out/regression-ad5e963b4ad56298)
+
+running 1 test
+test regression_20261204_000213_reject_existing_conversion_output::existing_output_rejected_even_when_encoder_exits_successfully ... FAILED
+
+failures:
+
+---- regression_20261204_000213_reject_existing_conversion_output::existing_output_rejected_even_when_encoder_exits_successfully stdout ----
+
+thread 'regression_20261204_000213_reject_existing_conversion_output::existing_output_rejected_even_when_encoder_exits_successfully' (18749164) panicked at tests/regression/20261204_000213_rejectExistingConversionOutput.rs:27:5:
+expected AlreadyExists, got Ok(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    regression_20261204_000213_reject_existing_conversion_output::existing_output_rejected_even_when_encoder_exits_successfully
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.34s
+
+error: test failed, to rerun pass `--test regression`

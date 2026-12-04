@@ -50,3 +50,6 @@ The development fuzz harness uses libfuzzer-sys under its own license.
 
 RustSec report data under docs/security includes advisory-specific licenses and
 attribution URLs. Historical third-party report text is not relicensed by LICENSE.
+
+The optional FFmpeg module also uses tempfile (MIT OR Apache-2.0) for private
+staging-directory ownership. Its license is unchanged by the project MIT license.

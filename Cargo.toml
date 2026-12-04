@@ -24,7 +24,7 @@ path = "src/lib.rs"
 default = []
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util", "tokio/net", "tokio-util/io"]
 torrent = ["dep:librqbit", "dep:librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
-ffmpeg = ["dep:serde", "dep:serde_json", "tokio/process"]
+ffmpeg = ["dep:serde", "dep:serde_json", "dep:tempfile", "tokio/process"]
 rtp = []
 webrtc = ["dep:webrtc-backend", "dep:bytes", "dep:rustls", "dep:serde_json"]
 full = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
@@ -46,6 +46,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 webrtc-backend = { package = "webrtc", version = "=0.14.0", optional = true }
+tempfile = { version = "3.27", optional = true }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["net", "process", "rt-multi-thread", "io-std", "test-util"] }
