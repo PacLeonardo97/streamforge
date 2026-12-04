@@ -57,11 +57,19 @@ pub struct Output {
     /// Captured stdout, bounded by configuration.
     pub stdout: Vec<u8>,
 }
+/// Encoding for an in-memory single-frame thumbnail.
+#[derive(Clone, Copy)]
+pub enum ThumbnailFormat {
+    /// Lossless PNG.
+    Png,
+    /// JPEG with FFmpeg quality level 4.
+    Jpeg,
+}
 async fn capture(mut reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    let mut buffer = [0u8; 8192];
+    let mut buffer = Box::new([0u8; 8192]);
     loop {
-        let count = reader.read(&mut buffer).await?;
+        let count = reader.read(buffer.as_mut()).await?;
         if count == 0 {
             return Ok(output);
         }
@@ -151,11 +159,32 @@ impl Ffmpeg {
     /// media, output overflow, timeout and cancellation. Never invents duration.
     pub async fn probe(&self, input: &Path, cancel: &CancellationToken) -> Result<Metadata> {
         let input = local_input(input).await?;
+        self.probe_input(input.into_os_string(), "file,pipe", cancel)
+            .await
+    }
+    /// Probe only a live bridge created by this library, without materializing its
+    /// payload. No arbitrary network URL is accepted. The caller must retain the
+    /// bridge through completion; shutdown or unavailable bytes propagate errors.
+    #[cfg(feature = "torrent")]
+    pub async fn probe_bridge(
+        &self,
+        bridge: &crate::torrent::http::Bridge,
+        cancel: &CancellationToken,
+    ) -> Result<Metadata> {
+        self.probe_input(bridge.url().into(), "http,tcp", cancel)
+            .await
+    }
+    async fn probe_input(
+        &self,
+        input: OsString,
+        protocols: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Metadata> {
         let mut args = words(&[
             "-v",
             "error",
             "-protocol_whitelist",
-            "file,pipe",
+            protocols,
             "-format_whitelist",
             "matroska,webm,mov,mp3,wav,ogg,flac,aac,avi,mpegts",
             "-show_streams",
@@ -163,7 +192,7 @@ impl Ffmpeg {
             "-of",
             "json",
         ]);
-        args.push(input.into_os_string());
+        args.push(input);
         let output = self
             .run(self.config.ffprobe.as_os_str(), &args, cancel)
             .await?;
@@ -303,6 +332,20 @@ impl Ffmpeg {
         width: u16,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
+        self.thumbnail_as(input, position, width, ThumbnailFormat::Png, cancel)
+            .await
+    }
+    /// Generate a PNG or JPEG thumbnail without writing consumer-owned files.
+    /// Width must be positive. Admission, subprocess diagnostics, captured bytes,
+    /// cancellation and deadlines follow this process owner's configured limits.
+    pub async fn thumbnail_as(
+        &self,
+        input: &Path,
+        position: Duration,
+        width: u16,
+        format: ThumbnailFormat,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
         if width == 0 {
             return Err(Error::Invalid("thumbnail width must be positive".into()));
         }
@@ -326,7 +369,12 @@ impl Ffmpeg {
             "-vf",
             &format!("scale={width}:-1"),
             "-c:v",
-            "png",
+            match format {
+                ThumbnailFormat::Png => "png",
+                ThumbnailFormat::Jpeg => "mjpeg",
+            },
+            "-q:v",
+            "4",
             "-f",
             "image2pipe",
             "pipe:1",
@@ -334,8 +382,14 @@ impl Ffmpeg {
         let output = self
             .run(self.config.ffmpeg.as_os_str(), &args, cancel)
             .await?;
-        if !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(Error::Invalid("thumbnail has no PNG frame".into()));
+        let valid = match format {
+            ThumbnailFormat::Png => output.stdout.starts_with(b"\x89PNG\r\n\x1a\n"),
+            ThumbnailFormat::Jpeg => {
+                output.stdout.starts_with(&[0xff, 0xd8]) && output.stdout.ends_with(&[0xff, 0xd9])
+            }
+        };
+        if !valid {
+            return Err(Error::Invalid("thumbnail has no encoded frame".into()));
         }
         Ok(output.stdout)
     }

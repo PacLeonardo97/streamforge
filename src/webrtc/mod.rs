@@ -15,6 +15,9 @@ use webrtc_backend::{
         sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+    rtp_transceiver::{
+        RTCRtpTransceiverInit, rtp_transceiver_direction::RTCRtpTransceiverDirection,
+    },
     track::track_local::{
         TrackLocal, TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP,
     },
@@ -32,6 +35,10 @@ pub struct IceServer {
 /// Publisher limits and transport policy.
 #[derive(Clone)]
 pub struct Config {
+    /// SDP media stream identifier (1..=128 ASCII alphanumeric, hyphen or underscore).
+    pub stream_id: String,
+    /// Negotiate audio before video for consumers requiring stable media ordering.
+    pub audio_first: bool,
     /// Maximum live/pending viewers.
     pub viewers: usize,
     /// Per-viewer outbound RTP packet slots.
@@ -52,6 +59,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            stream_id: "streamforge".into(),
+            audio_first: false,
             viewers: 8,
             queue_packets: 64,
             packet_bytes: 1500,
@@ -103,7 +112,13 @@ impl Publisher {
             ));
         }
 
-        if config.viewers == 0
+        if config.stream_id.is_empty()
+            || config.stream_id.len() > 128
+            || !config
+                .stream_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || config.viewers == 0
             || config.viewers > Semaphore::MAX_PERMITS
             || config.queue_packets == 0
             || config.queue_packets > Semaphore::MAX_PERMITS
@@ -203,25 +218,40 @@ impl Publisher {
         let setup = async {
             let mut tracks = Vec::new();
             let mut senders = Vec::new();
-            for (mime, clock, channels, name) in [
+            let mut layouts = [
                 ("video/VP8", 90000, 0, "video"),
                 ("audio/opus", 48000, 2, "audio"),
-            ] {
+            ];
+            if self.config.audio_first {
+                layouts.swap(0, 1);
+            }
+            for (mime, clock, channels, name) in layouts {
                 let track = Arc::new(TrackLocalStaticRTP::new(
                     RTCRtpCodecCapability {
                         mime_type: mime.into(),
                         clock_rate: clock,
                         channels,
+                        sdp_fmtp_line: if channels == 2 {
+                            "minptime=10;useinbandfec=1".into()
+                        } else {
+                            String::new()
+                        },
                         ..Default::default()
                     },
                     name.into(),
-                    "streamforge".into(),
+                    self.config.stream_id.clone(),
                 ));
-                let sender = upstream(
-                    pc.add_track(track.clone() as Arc<dyn TrackLocal + Send + Sync>)
-                        .await,
+                let transceiver = upstream(
+                    pc.add_transceiver_from_track(
+                        track.clone() as Arc<dyn TrackLocal + Send + Sync>,
+                        Some(RTCRtpTransceiverInit {
+                            direction: RTCRtpTransceiverDirection::Sendonly,
+                            send_encodings: Vec::new(),
+                        }),
+                    )
+                    .await,
                 )?;
-                senders.push(sender);
+                senders.push(transceiver.sender().await);
                 tracks.push(track);
             }
             let mut gathering = pc.gathering_complete_promise().await;
@@ -251,6 +281,7 @@ impl Publisher {
         let worker_cancel = cancel.clone();
         let timeout = self.config.timeout;
         let worker_pc = pc.clone();
+        let audio_first = self.config.audio_first;
         let mut tasks = vec![tokio::spawn(async move {
             loop {
                 let item =
@@ -259,8 +290,8 @@ impl Publisher {
                     break;
                 };
                 let index = match kind {
-                    Track::Video => 0,
-                    Track::Audio => 1,
+                    Track::Video => usize::from(audio_first),
+                    Track::Audio => usize::from(!audio_first),
                 };
                 let result = tokio::select! {biased;()=worker_cancel.cancelled()=>break,r=tokio::time::timeout(timeout,tracks[index].write(&bytes))=>r};
                 if !matches!(result, Ok(Ok(_))) {
@@ -382,6 +413,12 @@ impl Publisher {
     /// Cancel admission, close every peer, and await all tasks.
     pub async fn shutdown(&self) -> Result<()> {
         self.cancel.cancel();
+        self.disconnect_all().await
+    }
+    /// Close current viewers and join their tasks without permanently stopping
+    /// admission. Callers must serialize this against new offers when they need
+    /// a stable empty viewer set. Shutdown also cancels future admission.
+    pub async fn disconnect_all(&self) -> Result<()> {
         let ids: Vec<_> = self.peers.lock().await.keys().copied().collect();
         let mut error = None;
         for id in ids {

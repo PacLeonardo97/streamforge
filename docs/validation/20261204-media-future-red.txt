@@ -1,0 +1,22 @@
+   Compiling streamforge-rs v0.1.0 (<repository>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.30s
+     Running tests/regression/mod.rs (target/debug/build/streamforge-rs/246e84b670a96406/out/regression-246e84b670a96406)
+
+running 1 test
+test regression_20261204_102949_bound_media_future_stack::media_futures_do_not_embed_pipe_capture_buffers ... FAILED
+
+failures:
+
+---- regression_20261204_102949_bound_media_future_stack::media_futures_do_not_embed_pipe_capture_buffers stdout ----
+
+thread 'regression_20261204_102949_bound_media_future_stack::media_futures_do_not_embed_pipe_capture_buffers' (19034943) panicked at tests/regression/20261204_102949_boundMediaFutureStack.rs:18:5:
+probe retains 17608 bytes
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    regression_20261204_102949_bound_media_future_stack::media_futures_do_not_embed_pipe_capture_buffers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test regression`

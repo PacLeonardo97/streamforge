@@ -1,5 +1,13 @@
 # API overview
 
+Local consumer additions: `Ffmpeg::thumbnail_as` selects PNG or JPEG while
+`thumbnail` retains PNG behavior. With `ffmpeg,torrent`, `probe_bridge` probes a
+borrowed library-owned loopback bridge without downloading the payload to disk;
+it does not accept arbitrary URLs. WebRTC `Config` now exposes `stream_id` and
+`audio_first`; tracks are send-only. `Publisher::disconnect_all` joins current
+viewers while allowing subsequent offers, whereas `shutdown` ends admission.
+See ADR 0005 and the local consumer validation record for compatibility limits.
+
 Use `StreamForge::builder()` to configure only needed backends. Default package
 features are empty; `full` enables all five optional modules. The following configurations were checked locally: default,
 no-default, each individual backend feature, and all features. The feature-isolation script checks all 32 subsets and verifies disabled backend dependencies are absent.
