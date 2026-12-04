@@ -22,6 +22,9 @@ mod regression_20261204_100018_reject_vulnerable_crypto_graph;
 #[cfg(feature = "ffmpeg")]
 #[path = "20261204_102949_boundMediaFutureStack.rs"]
 mod regression_20261204_102949_bound_media_future_stack;
+#[cfg(feature = "torrent")]
+#[path = "20261204_230405_preserveTorrentHashAdmission.rs"]
+mod regression_20261204_230405_preserve_torrent_hash_admission;
 
 #[cfg(feature = "ffmpeg")]
 #[path = "20261204_000213_rejectExistingConversionOutput.rs"]

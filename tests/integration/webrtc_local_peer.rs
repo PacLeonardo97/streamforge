@@ -5,12 +5,41 @@ use std::{
 };
 use streamforge_rs::webrtc::{Config, Publisher, Track};
 use webrtc_backend::{
-    api::{APIBuilder, media_engine::MediaEngine},
+    media_stream::track_remote::{TrackRemote, TrackRemoteEvent},
     peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription,
+        MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+        RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
     },
 };
+struct ReceiverEvents {
+    connected: tokio::sync::mpsc::Sender<()>,
+    gathered: tokio::sync::mpsc::Sender<()>,
+    packets: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for ReceiverEvents {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            let _ = self.gathered.try_send(());
+        }
+    }
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            let _ = self.connected.try_send(());
+        }
+    }
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let tx = self.packets.clone();
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    let _ = tx.send(packet.payload.to_vec()).await;
+                    break;
+                }
+            }
+        });
+    }
+}
 
 fn ensure_crypto_provider() {
     static INIT: Once = Once::new();
@@ -36,38 +65,24 @@ async fn local_receiver_gets_opus_and_viewer_limits_cleanup() {
 
         let mut media = MediaEngine::default();
         media.register_default_codecs().unwrap();
-        let receiver = Arc::new(
-            APIBuilder::new()
-                .with_media_engine(media)
-                .build()
-                .new_peer_connection(RTCConfiguration::default())
-                .await
-                .unwrap(),
-        );
-        let (connected_tx, mut connected_rx) = tokio::sync::mpsc::channel(1);
-        receiver.on_peer_connection_state_change(Box::new(move |state| {
-            let connected_tx = connected_tx.clone();
-            Box::pin(async move {
-                if state == RTCPeerConnectionState::Connected {
-                    let _ = connected_tx.try_send(());
-                }
-            })
-        }));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        receiver.on_track(Box::new(move |track, _, _| {
-            let tx = tx.clone();
-            Box::pin(async move {
-                if let Ok((packet, _)) = track.read_rtp().await {
-                    let _ = tx.send(packet.payload.to_vec()).await;
-                }
-            })
-        }));
-
+        let (connected, mut connected_rx) = tokio::sync::mpsc::channel(1);
+        let (gathered_tx, mut gathered) = tokio::sync::mpsc::channel(1);
+        let (packets, mut rx) = tokio::sync::mpsc::channel(4);
+        let receiver = PeerConnectionBuilder::new()
+            .with_media_engine(media)
+            .with_handler(Arc::new(ReceiverEvents {
+                connected,
+                gathered: gathered_tx,
+                packets,
+            }))
+            .with_udp_addrs(vec!["0.0.0.0:0"])
+            .build()
+            .await
+            .unwrap();
         receiver
             .set_remote_description(RTCSessionDescription::offer(offer).unwrap())
             .await
             .unwrap();
-        let mut gathered = receiver.gathering_complete_promise().await;
         let answer = receiver.create_answer(None).await.unwrap();
         receiver.set_local_description(answer).await.unwrap();
         let _ = gathered.recv().await;
