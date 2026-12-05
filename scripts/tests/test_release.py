@@ -45,7 +45,7 @@ class ReleasePolicy(unittest.TestCase):
             release.validate_registry("0.1.0", unavailable)
 
     def test_review_rules_fail_closed(self):
-        for environment in [{}, {"name": "prod"}, {"name": "prod", "protection_rules": [{"type": "required_reviewers", "reviewers": [1]}]}]:
+        for environment in [{}, {"name": "prod"}, {"name": "prod", "protection_rules": [{"type": "required_reviewers", "reviewers": []}]}]:
             with self.assertRaises(release.ReleaseError):
                 release.validate_environment(environment)
         release.validate_environment({"name": "prod", "protection_rules": [{"type": "required_reviewers", "reviewers": [1], "prevent_self_review": True}]})

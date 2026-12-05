@@ -11,12 +11,13 @@ No command in this guide is authorization to publish during implementation.
    **CARGO_REGISTRY_TOKEN**, with those exact names. Do not rename or recreate them.
    Verify the existing token is valid, unexpired and scoped for publishing this
    crate using the intended crates.io owner account. Do not print or upload it.
-2. In repository Settings → Environments → prod, enable **Required reviewers** and
-   **Prevent self-review**, assigning at least one reviewer other than the release
-   initiator. The workflow checks these rules through the read-only environments
-   API and refuses publication if they are missing. Do not rely on merely naming
-   an environment to enable approval. If the account/visibility plan does not
-   provide these protections, stop and arrange a supported protected environment.
+2. In repository Settings → Environments → prod, enable **Required reviewers**
+   and assign at least one authorized maintainer. Disable **Prevent self-review**
+   when the repository owner must initiate and approve releases independently.
+   Manual deployment approval remains mandatory. The workflow checks the reviewer
+   configuration through the read-only environments API and refuses publication
+   when required reviewers are missing. Do not rely on merely naming an
+   environment to enable approval.
 3. Configure prod's selected deployment refs to allow **tags** matching `v*`.
    Prefer disabling administrator bypass. Protect `main`, require reviewed workflow
    changes and passing CI, and restrict release-tag creation to maintainers.

@@ -36,3 +36,6 @@ mod regression_20261205_001410_reject_rtp_port_collision;
 
 #[path = "20261205_003328_normalizeWindowsPackagePaths.rs"]
 mod regression_20261205_003328_normalize_windows_package_paths;
+
+#[path = "20261205_011100_allowOwnerReleaseApproval.rs"]
+mod regression_20261205_011100_allow_owner_release_approval;
