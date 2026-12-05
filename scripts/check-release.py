@@ -10,6 +10,7 @@ import sys
 import tomllib
 import urllib.error
 import urllib.request
+import urllib.parse
 
 REPOSITORY = "PacLeonardo97/streamforge"
 PACKAGE = "streamforge-rs"
@@ -101,12 +102,77 @@ def validate_environment(data):
         raise ReleaseError("Configure prod Required reviewers in GitHub Settings before releasing")
 
 
+REQUIRED_WORKFLOWS = (
+    "ci.yml",
+    "security.yml",
+    "package.yml",
+)
+
+
+def validate_workflow_runs(data, sha, workflow):
+    if not isinstance(data, dict):
+        raise ReleaseError(f"Invalid workflow response: {workflow}")
+
+    runs = data.get("workflow_runs")
+
+    if not isinstance(runs, list) or not runs:
+        raise ReleaseError(f"No main CI result for {workflow} at {sha}")
+
+    run = runs[0]
+
+    if not isinstance(run, dict):
+        raise ReleaseError(f"Invalid workflow run: {workflow}")
+
+    repository = run.get("head_repository")
+
+    if (
+        run.get("head_sha") != sha
+        or run.get("head_branch") != "main"
+        or run.get("event") != "push"
+        or not isinstance(repository, dict)
+        or repository.get("full_name") != REPOSITORY
+    ):
+        raise ReleaseError(f"Workflow identity mismatch: {workflow}")
+
+    if run.get("status") != "completed":
+        raise ReleaseError(f"Workflow is not completed: {workflow}")
+
+    if run.get("conclusion") != "success":
+        raise ReleaseError(f"Workflow did not succeed: {workflow}")
+
+    print(f"Verified successful {workflow} for {sha}")
+
+
+def validate_ci(sha, token, fetch=fetch_json):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ReleaseError("Invalid release commit SHA")
+
+    if not token:
+        raise ReleaseError("GitHub token is required to validate CI")
+
+    query = urllib.parse.urlencode({
+        "branch": "main",
+        "event": "push",
+        "head_sha": sha,
+        "per_page": 1,
+    })
+
+    for workflow in REQUIRED_WORKFLOWS:
+        url = (
+            f"https://api.github.com/repos/{REPOSITORY}"
+            f"/actions/workflows/{workflow}/runs?{query}"
+        )
+
+        validate_workflow_runs(fetch(url, token=token), sha, workflow)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--check-ref", action="store_true")
     parser.add_argument("--check-registry", action="store_true")
     parser.add_argument("--check-environment", action="store_true")
+    parser.add_argument("--check-ci", action="store_true")
     args = parser.parse_args()
     with (ROOT / "Cargo.toml").open("rb") as handle:
         validate_version(args.version, tomllib.load(handle))
@@ -119,6 +185,11 @@ def main():
         if not token:
             raise ReleaseError("GitHub token is required to inspect existing prod protection rules")
         validate_environment(fetch_json(f"https://api.github.com/repos/{REPOSITORY}/environments/prod", token=token))
+    if args.check_ci:
+        validate_ci(
+            os.environ.get("GITHUB_SHA", ""),
+            os.environ.get("GH_TOKEN"),
+        )
     print(f"Release preflight passed for {PACKAGE} {args.version}")
 
 
