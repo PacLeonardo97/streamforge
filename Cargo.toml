@@ -25,7 +25,7 @@ default = []
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util", "tokio/net", "tokio-util/io"]
 torrent = ["dep:librqbit", "dep:librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
 ffmpeg = ["dep:serde", "dep:serde_json", "dep:tempfile", "tokio/process"]
-rtp = []
+rtp = ["tokio/net"]
 webrtc = ["dep:webrtc-backend", "dep:rtc", "dep:async-trait", "dep:rand", "dep:bytes", "dep:rustls"]
 full = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
 
@@ -121,12 +121,12 @@ required-features = ["http"]
 [[test]]
 name = "ffmpeg_media"
 path = "tests/integration/ffmpeg_media.rs"
-required-features = ["ffmpeg"]
+required-features = ["ffmpeg", "rtp"]
 
 [[test]]
 name = "torrent_local_seed"
 path = "tests/integration/torrent_local_seed.rs"
-required-features = ["torrent"]
+required-features = ["torrent", "rtp"]
 
 [[test]]
 name = "webrtc_local_peer"
@@ -141,3 +141,6 @@ required-features = ["rtp"]
 
 [patch.crates-io]
 librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }
+
+[patch.crates-io.librqbit]
+path = "vendor/librqbit"

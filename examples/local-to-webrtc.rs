@@ -7,5 +7,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 2 {
         return Err("usage: local-to-webrtc FILE".into());
     }
-    broadcast::broadcast(std::path::Path::new(&args[1]), 1).await
+    broadcast::broadcast(
+        streamforge_rs::webrtc::pipeline::Input::Local(std::path::Path::new(&args[1])),
+        1,
+    )
+    .await
 }
