@@ -44,7 +44,7 @@ Each regression records bug symptom, expected behavior, reproduction conditions 
 Treat all input as untrusted. Enforce configurable budgets for RAM, temporary disk, peers, files, metadata, processes, connections, output queues and timeouts. Distinguish logical cache bytes from process RSS and physical disk use. Reject oversized chunks; account for allocation overhead where relevant. Enforce path containment, SSRF protections, DNS rebinding defenses, protocol allowlists and safe argument passing without shell interpolation. Respect private torrent restrictions; do not enable DHT for private torrents. Bind HTTP bridge to loopback by default, restrict access and validate ranges. Do not log secrets, tracker credentials or TURN credentials. Ensure shutdown cancels tasks, releases sockets, reaps children and removes owned temporary data. Do not delete user-owned files. Do not install a global TLS crypto provider silently in a library; document/configure provider selection.
 
 ## Quality gates
-Run from repository root, with pinned toolchain and installed tools:
+Run applicable functional checks from repository root, with the pinned toolchain and installed tools:
 ```sh
 cargo fmt --all -- --check
 cargo check --all-targets --all-features --locked
@@ -52,10 +52,102 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 cargo test --doc --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
-cargo audit
-cargo deny check
 ```
+Dedicated local dependency security validation is conditional on the current task's dependency changes, as defined below. When triggered, refresh the advisory database and run `cargo audit` and `cargo deny --all-features check`; include separate checked-in development lockfiles when affected. Ordinary source, refactoring, documentation and bug-fix tasks that leave the dependency graph unchanged do not require these additional local audit commands.
+
+`scripts/quality.sh` remains the complete CI/release gate, including unconditional security checks. CI, scheduled security and release jobs must continue running their existing security gates regardless of whether a change modifies dependencies. For ordinary local work, run the applicable functional commands above rather than invoking the complete CI script solely as a default. An explicitly requested complete CI/release validation still includes all security checks.
+
+Use cargo-audit 0.23.0 and cargo-deny 0.22.2, matching CI. Check versions and PATH before installing; do not duplicate an already available required version. No Git hooks or additional validation framework are required. Determine the trigger from changes made by the current task, including dependency features/sources and lockfile resolution; unrelated pre-existing changes do not by themselves turn a documentation task into a dependency task.
+
+The initial dependency-governance remediation requires a complete audit even if it ultimately retains the existing graph. Existing unresolved findings remain documented blockers, not implicit owner-approved exceptions or permission to recommend committing or pushing unresolved dependency changes.
+
 Also test default, no-default and individual supported feature combinations (cargo-hack or explicit matrix), run regression registration check, deterministic E2E tests, relevant benchmarks and fuzz smoke tests. If features are intentionally mutually exclusive, document and test every supported combination rather than pretending all-features is valid. CI must enforce zero compiler/clippy/rustdoc warnings, zero failing tests and no unapproved security/license exceptions. Install FFmpeg/FFprobe in media CI jobs; missing required binaries must fail those jobs, not silently skip. Live public-network tests must be opt-in and separate from deterministic CI. Test Linux x86_64, Linux ARM64, macOS ARM64 and Windows x86_64; report unsupported or unverified configurations. Hardware-specific acceleration requires real hardware validation; CPU fallback must be tested in CI. Use coverage reports and meaningful assertions; target at least 85% line coverage for owned core logic, with documented exceptions, not as a substitute for behavior tests.
+
+## Dependency Security and Admission Policy — Mandatory
+
+### Trigger conditions
+
+The dedicated local dependency security validation is mandatory only when the current task:
+
+- Adds a new dependency.
+- Updates an existing dependency.
+- Replaces an existing dependency.
+- Changes dependency features or sources.
+- Changes the resolved dependency graph in Cargo.lock.
+
+This policy applies to direct, transitive, optional, development, build and platform-specific dependencies.
+
+Do not execute additional dependency security validation for ordinary source code changes, refactoring, documentation changes or bug fixes that do not modify the resolved dependency graph.
+
+Existing CI and release security gates remain mandatory and unchanged.
+
+### Before introducing a dependency
+
+The agent MUST:
+
+1. Determine whether the dependency is actually necessary.
+2. Verify whether existing dependencies or the Rust standard library already provide the required functionality.
+3. Inspect the dependency's maintenance status.
+4. Inspect known security advisories.
+5. Verify license compatibility.
+6. Verify compatibility with the project's pinned Rust toolchain.
+7. Inspect the dependency's transitive dependency graph.
+8. Inspect required features and disable unnecessary default features where appropriate.
+9. Verify compatibility with supported operating systems and architectures.
+10. Evaluate whether the dependency introduces unnecessary complexity or duplication.
+
+Do not select a dependency exclusively because it is popular or has a recent release.
+
+### After modifying dependencies
+
+The agent MUST:
+
+1. Update and validate Cargo.lock.
+2. Inspect newly introduced and modified transitive dependencies.
+3. Refresh the security advisory database.
+4. Execute `cargo audit`.
+5. Execute `cargo deny --all-features check`.
+6. Verify compilation with all affected feature combinations.
+7. Run relevant functional and regression tests.
+8. Verify that the dependency does not break public API compatibility.
+9. Report any remaining vulnerabilities, maintenance warnings or license issues.
+
+The dependency modification is not complete until these validations have passed.
+
+If a security check fails, resolve the underlying dependency issue before declaring the task complete.
+
+### Security restrictions
+
+Agents MUST NOT:
+
+- Introduce dependencies with unresolved known security vulnerabilities.
+- Ignore security advisories to make validation pass.
+- Disable cargo-audit or cargo-deny.
+- Weaken existing license policies.
+- Force incompatible major dependency versions.
+- Introduce unnecessary forks or patches.
+- Silently accept abandoned or deprecated dependencies.
+- Claim that a dependency is secure without performing the required validation.
+- Recommend committing or pushing unresolved dependency changes.
+
+Any exception requires explicit owner approval and documented technical justification.
+
+### Dependency validation reporting
+
+Whenever this policy is triggered, the agent MUST report:
+
+- Dependency name.
+- Previous version, when applicable.
+- Selected version.
+- Reason for the dependency change.
+- Newly introduced transitive dependencies.
+- Security audit result.
+- License validation result.
+- Maintenance status.
+- Compilation and test results.
+- Remaining limitations or risks.
+
+When no dependency changes occur, this additional report and dedicated local dependency audit are not required.
 
 ## Releases and commits
 Use English Conventional Commits 1.0.0, imperative mood, no trailing period. Examples: `feat(torrent): add bounded range streaming`, `fix(rtp): preserve timestamps across seek`. Run tests, type checking and lint before push. Never rewrite history or bypass branch protection without explicit authorization. Pin CI actions to reviewed immutable SHAs where practical; use least privilege. Publish only after license/dependency review, package dry runs, documentation and explicit owner approval. Do not publish secrets or source copied without permission. Keep CHANGELOG and public API compatibility current.

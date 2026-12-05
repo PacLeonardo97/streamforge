@@ -11,6 +11,14 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def normalize_package_paths(listed: str) -> set[str]:
+    """Normalize Cargo package paths across supported platforms."""
+    return {
+        path.replace("\\", "/")
+        for path in listed.splitlines()
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-dirty", action="store_true", help="Local uncommitted validation only; never used in release CI")
@@ -26,7 +34,7 @@ def main():
             raise SystemExit("Root package contains a path dependency")
     dirty = ["--allow-dirty"] if args.allow_dirty else []
     listed = subprocess.check_output(["cargo", "package", "--list", "--locked", *dirty], cwd=ROOT, text=True)
-    files = set(listed.splitlines())
+    files = normalize_package_paths(listed)
     required = {"LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "licenses/MPL-2.0.txt",
                 "licenses/CDLA-Permissive-2.0.txt", "src/lib.rs", "tests/regression/mod.rs"}
     for kind in ["test", "example", "bench"]:

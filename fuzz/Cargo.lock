@@ -2802,44 +2802,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "streamforge-core"
+name = "streamforge-rs"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "librqbit",
+ "librqbit-core",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
 ]
 
 [[package]]
-name = "streamforge-fuzz"
+name = "streamforge-rs-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "streamforge-rtp",
- "streamforge-torrent",
-]
-
-[[package]]
-name = "streamforge-rtp"
-version = "0.1.0"
-dependencies = [
- "streamforge-core",
- "tokio",
-]
-
-[[package]]
-name = "streamforge-torrent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "librqbit",
- "librqbit-core",
- "streamforge-core",
- "tokio",
- "url",
- "uuid",
+ "streamforge-rs",
 ]
 
 [[package]]

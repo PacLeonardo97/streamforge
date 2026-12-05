@@ -2,23 +2,54 @@
 //! No global TLS provider is installed. Peers, queues and feedback are bounded.
 use crate::core::{CancellationToken, Error, Result};
 use bytes::Bytes;
+use rtc::{
+    media_stream::MediaStreamTrack,
+    rtp::packet::Packet,
+    rtp_transceiver::{
+        RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+        rtp_sender::{
+            RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+            RtpCodecKind,
+        },
+    },
+    shared::marshal::Unmarshal,
+};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinHandle,
 };
 use webrtc_backend::{
-    api::{APIBuilder, media_engine::MediaEngine},
-    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
+    media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
     peer_connection::{
-        RTCPeerConnection, configuration::RTCConfiguration,
-        sdp::session_description::RTCSessionDescription,
-    },
-    rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-    track::track_local::{
-        TrackLocal, TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP,
+        MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
+        RTCPeerConnectionState, RTCSessionDescription,
     },
 };
+struct Events {
+    gathered: tokio::sync::watch::Sender<bool>,
+    connected: tokio::sync::watch::Sender<bool>,
+    cancel: CancellationToken,
+}
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Events {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathered.send_replace(true);
+        }
+    }
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        self.connected
+            .send_replace(state == RTCPeerConnectionState::Connected);
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            self.cancel.cancel();
+        }
+    }
+}
 /// STUN/TURN settings. Deliberately not Debug to protect credentials.
 #[derive(Clone, Default)]
 pub struct IceServer {
@@ -32,6 +63,10 @@ pub struct IceServer {
 /// Publisher limits and transport policy.
 #[derive(Clone)]
 pub struct Config {
+    /// SDP media stream identifier (1..=128 ASCII alphanumeric, hyphen or underscore).
+    pub stream_id: String,
+    /// Negotiate audio before video for consumers requiring stable media ordering.
+    pub audio_first: bool,
     /// Maximum live/pending viewers.
     pub viewers: usize,
     /// Per-viewer outbound RTP packet slots.
@@ -52,6 +87,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            stream_id: "streamforge".into(),
+            audio_first: false,
             viewers: 8,
             queue_packets: 64,
             packet_bytes: 1500,
@@ -72,7 +109,7 @@ pub enum Track {
     Audio,
 }
 struct Peer {
-    pc: Arc<RTCPeerConnection>,
+    pc: Arc<dyn PeerConnection>,
     tx: mpsc::Sender<(Track, Bytes)>,
     cancel: CancellationToken,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -103,7 +140,13 @@ impl Publisher {
             ));
         }
 
-        if config.viewers == 0
+        if config.stream_id.is_empty()
+            || config.stream_id.len() > 128
+            || !config
+                .stream_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || config.viewers == 0
             || config.viewers > Semaphore::MAX_PERMITS
             || config.queue_packets == 0
             || config.queue_packets > Semaphore::MAX_PERMITS
@@ -154,14 +197,14 @@ impl Publisher {
         let mut media = MediaEngine::default();
         for (kind, mime, clock, channels, pt) in [
             (
-                RTPCodecType::Video,
+                RtpCodecKind::Video,
                 "video/VP8",
                 90000,
                 0,
                 self.config.video_payload_type,
             ),
             (
-                RTPCodecType::Audio,
+                RtpCodecKind::Audio,
                 "audio/opus",
                 48000,
                 2,
@@ -170,23 +213,28 @@ impl Publisher {
         ] {
             upstream(media.register_codec(
                 RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
+                    rtp_codec: RTCRtpCodec {
                         mime_type: mime.into(),
                         clock_rate: clock,
                         channels,
-                        ..Default::default()
+                        sdp_fmtp_line: if channels == 2 {
+                            "minptime=10;useinbandfec=1".into()
+                        } else {
+                            String::new()
+                        },
+                        rtcp_feedback: vec![],
                     },
                     payload_type: pt,
-                    ..Default::default()
                 },
                 kind,
             ))?;
         }
-        let api = APIBuilder::new().with_media_engine(media).build();
-        let pc = Arc::new(upstream(
-            api.new_peer_connection(RTCConfiguration {
-                ice_servers: self
-                    .config
+        let cancel = self.cancel.child_token();
+        let (gathered_tx, mut gathered) = tokio::sync::watch::channel(false);
+        let (connected_tx, connected) = tokio::sync::watch::channel(false);
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(
+                self.config
                     .ice_servers
                     .iter()
                     .map(|s| RTCIceServer {
@@ -195,52 +243,88 @@ impl Publisher {
                         credential: s.credential.clone(),
                     })
                     .collect(),
-                ..Default::default()
-            })
-            .await,
+            )
+            .build();
+        let pc: Arc<dyn PeerConnection> = Arc::new(upstream(
+            PeerConnectionBuilder::new()
+                .with_configuration(config)
+                .with_media_engine(media)
+                .with_handler(Arc::new(Events {
+                    gathered: gathered_tx,
+                    connected: connected_tx,
+                    cancel: cancel.clone(),
+                }))
+                .with_udp_addrs(vec!["0.0.0.0:0", "[::]:0"])
+                .build()
+                .await,
         )?);
-        let cancel = self.cancel.child_token();
         let setup = async {
             let mut tracks = Vec::new();
-            let mut senders = Vec::new();
-            for (mime, clock, channels, name) in [
+
+            let mut layouts = [
                 ("video/VP8", 90000, 0, "video"),
                 ("audio/opus", 48000, 2, "audio"),
-            ] {
-                let track = Arc::new(TrackLocalStaticRTP::new(
-                    RTCRtpCodecCapability {
-                        mime_type: mime.into(),
-                        clock_rate: clock,
-                        channels,
-                        ..Default::default()
-                    },
-                    name.into(),
-                    "streamforge".into(),
-                ));
-                let sender = upstream(
-                    pc.add_track(track.clone() as Arc<dyn TrackLocal + Send + Sync>)
-                        .await,
-                )?;
-                senders.push(sender);
-                tracks.push(track);
+            ];
+            if self.config.audio_first {
+                layouts.swap(0, 1);
             }
-            let mut gathering = pc.gathering_complete_promise().await;
+            for (mime, clock, channels, name) in layouts {
+                let kind = if channels == 2 {
+                    RtpCodecKind::Audio
+                } else {
+                    RtpCodecKind::Video
+                };
+                let ssrc = rand::random::<u32>().max(1);
+                let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+                    self.config.stream_id.clone(),
+                    name.to_owned(),
+                    name.to_owned(),
+                    kind,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(ssrc),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: mime.into(),
+                            clock_rate: clock,
+                            channels,
+                            sdp_fmtp_line: if channels == 2 {
+                                "minptime=10;useinbandfec=1".into()
+                            } else {
+                                String::new()
+                            },
+                            rtcp_feedback: vec![],
+                        },
+                        ..Default::default()
+                    }],
+                )));
+                upstream(
+                    pc.add_transceiver_from_track(
+                        track.clone(),
+                        Some(RTCRtpTransceiverInit {
+                            direction: RTCRtpTransceiverDirection::Sendonly,
+                            ..Default::default()
+                        }),
+                    )
+                    .await,
+                )?;
+                tracks.push((track, ssrc));
+            }
             let offer = upstream(pc.create_offer(None).await)?;
             upstream(pc.set_local_description(offer).await)?;
-            let _ = gathering.recv().await;
-            if pc.ice_gathering_state()
-                != webrtc_backend::ice_transport::ice_gathering_state::RTCIceGatheringState::Complete
-            {
-                return Err(Error::Provider("ICE gathering incomplete".into()));
-            }
+            gathered
+                .wait_for(|ready| *ready)
+                .await
+                .map_err(|_| Error::Task)?;
             let sdp = pc.local_description().await.ok_or(Error::Task)?.sdp;
             if sdp.len() > self.config.signaling_bytes {
                 return Err(Error::Exhausted("SDP bytes"));
             }
-            Ok((sdp, tracks, senders))
+            Ok((sdp, tracks))
         };
         let result = tokio::select! {biased;()=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(self.config.timeout,setup)=>r.map_err(|_|Error::Timeout).and_then(|r|r)};
-        let (sdp, tracks, senders) = match result {
+        let (sdp, tracks) = match result {
             Ok(v) => v,
             Err(e) => {
                 let _ = pc.close().await;
@@ -251,6 +335,8 @@ impl Publisher {
         let worker_cancel = cancel.clone();
         let timeout = self.config.timeout;
         let worker_pc = pc.clone();
+        let audio_first = self.config.audio_first;
+        let feedback_tracks = tracks.clone();
         let mut tasks = vec![tokio::spawn(async move {
             loop {
                 let item =
@@ -259,10 +345,18 @@ impl Publisher {
                     break;
                 };
                 let index = match kind {
-                    Track::Video => 0,
-                    Track::Audio => 1,
+                    Track::Video => usize::from(audio_first),
+                    Track::Audio => usize::from(!audio_first),
                 };
-                let result = tokio::select! {biased;()=worker_cancel.cancelled()=>break,r=tokio::time::timeout(timeout,tracks[index].write(&bytes))=>r};
+                if !*connected.borrow() {
+                    continue;
+                }
+                let mut data = bytes;
+                let Ok(mut packet) = Packet::unmarshal(&mut data) else {
+                    continue;
+                };
+                packet.header.ssrc = tracks[index].1;
+                let result = tokio::select! {biased;()=worker_cancel.cancelled()=>break,r=tokio::time::timeout(timeout,tracks[index].0.write_rtp(packet))=>r};
                 if !matches!(result, Ok(Ok(_))) {
                     worker_cancel.cancel();
                     break;
@@ -270,9 +364,15 @@ impl Publisher {
             }
             let _ = worker_pc.close().await;
         })];
-        for sender in senders {
+        for (track, _) in feedback_tracks {
             let token = cancel.clone();
-            tasks.push(tokio::spawn(async move {loop{tokio::select!{biased;()=token.cancelled()=>break,r=sender.read_rtcp()=>{if r.is_err(){break;}}}}}));
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! { biased; () = token.cancelled() => break, event = track.poll() => {
+                        if event.is_none() { tokio::time::sleep(Duration::from_millis(20)).await; }
+                    }}
+                }
+            }));
         }
         peers.insert(
             id,
@@ -318,6 +418,7 @@ impl Publisher {
                         sdp_mid: mid,
                         sdp_mline_index: line,
                         username_fragment: None,
+                        url: None,
                     })
                     .await,
             )
@@ -382,6 +483,12 @@ impl Publisher {
     /// Cancel admission, close every peer, and await all tasks.
     pub async fn shutdown(&self) -> Result<()> {
         self.cancel.cancel();
+        self.disconnect_all().await
+    }
+    /// Close current viewers and join their tasks without permanently stopping
+    /// admission. Callers must serialize this against new offers when they need
+    /// a stable empty viewer set. Shutdown also cancels future admission.
+    pub async fn disconnect_all(&self) -> Result<()> {
         let ids: Vec<_> = self.peers.lock().await.keys().copied().collect();
         let mut error = None;
         for id in ids {

@@ -1,3 +1,6 @@
+#[path = "rtp_ports.rs"]
+mod rtp_ports;
+
 use std::{path::Path, sync::Arc};
 use streamforge_rs::{
     CancellationToken,
@@ -32,8 +35,8 @@ pub async fn broadcast(input: &Path, viewers: u64) -> Result<(), Box<dyn std::er
         }
         publisher.answer(id, serde_json::from_str(&line)?).await?;
     }
-    let video = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let audio = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await?;
+    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await?;
     let options = RtpEncode {
         video: Some(RtpTarget {
             address: video.local_addr()?,

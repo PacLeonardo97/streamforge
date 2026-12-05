@@ -1,4 +1,7 @@
 //! Real FFmpeg integration tests. Missing executables fail rather than skip.
+#[path = "../../examples/support/rtp_ports.rs"]
+mod rtp_ports;
+
 #[path = "../fixtures/media.rs"]
 mod media;
 
@@ -17,6 +20,52 @@ fn encoder() -> Encode {
         video_bitrate: Some(100_000),
         volume: Some(0.5),
     }
+}
+
+#[tokio::test]
+async fn jpeg_thumbnail_preserves_consumer_file_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thumbnail-source.webm");
+    media::generate_webm_fixture(&path, true, "1.3").await;
+    let before = tokio::fs::read(&path).await.unwrap();
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let bytes = api
+        .thumbnail_as(
+            &path,
+            Duration::from_millis(50),
+            48,
+            ThumbnailFormat::Jpeg,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(bytes.starts_with(&[0xff, 0xd8]));
+    assert!(bytes.ends_with(&[0xff, 0xd9]));
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+}
+
+#[cfg(feature = "torrent")]
+#[tokio::test]
+async fn probe_owned_bridge_without_materializing_its_payload() {
+    use std::sync::Arc;
+    use streamforge_rs::torrent::http::{Bridge, LocalFile};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge.webm");
+    media::generate_webm_fixture(&path, true, "0.5").await;
+    let bridge = Bridge::start(
+        Arc::new(LocalFile::open(&path).await.unwrap()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let metadata = api
+        .probe_bridge(&bridge, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(metadata.tracks.iter().any(|track| track.kind == "video"));
+    assert!(metadata.tracks.iter().any(|track| track.kind == "audio"));
+    bridge.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -199,8 +248,8 @@ async fn emits_real_vp8_and_opus_rtp() {
     let path = dir.path().join("fixture.webm");
     media::generate_webm_fixture(&path, true, "0.3").await;
     let api = Ffmpeg::new(Config::default()).unwrap();
-    let video = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let audio = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
+    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
     let options = RtpEncode {
         video: Some(RtpTarget {
             address: video.local_addr().unwrap(),

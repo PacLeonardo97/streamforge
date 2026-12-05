@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add JPEG thumbnails, owned-bridge probing and configurable WebRTC media ordering
+  and stream IDs for local consumer integration; preserve reusable peer cleanup.
+- Move bounded media pipe buffers off async future state and retain a dedicated
+  regression for consumer stack-size lint failures.
+
 - Upgrade the private WebRTC backend from 0.14.0 to 0.17.3, resolving
   RUSTSEC-2026-0387 through crypto-bigint 0.7.11 without changing public APIs.
   RUSTSEC-2026-0620 and RUSTSEC-2026-0293 remain upstream release blockers;

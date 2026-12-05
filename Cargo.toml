@@ -26,7 +26,7 @@ http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:future
 torrent = ["dep:librqbit", "dep:librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
 ffmpeg = ["dep:serde", "dep:serde_json", "dep:tempfile", "tokio/process"]
 rtp = []
-webrtc = ["dep:webrtc-backend", "dep:bytes", "dep:rustls", "dep:serde_json"]
+webrtc = ["dep:webrtc-backend", "dep:rtc", "dep:async-trait", "dep:rand", "dep:bytes", "dep:rustls"]
 full = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
 
 [dependencies]
@@ -38,14 +38,17 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-n
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "=0.7.1", optional = true }
 futures-util = { version = "0.3", optional = true }
-librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls", "disable-upload"], optional = true }
-librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-crypto-hash"], optional = true }
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
+librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"], optional = true }
 anyhow = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
-webrtc-backend = { package = "webrtc", version = "=0.17.3", optional = true }
+rtc = { version = "=0.21.2", optional = true }
+async-trait = { version = "=0.1.92", optional = true }
+rand = { version = "=0.10.4", optional = true }
+webrtc-backend = { package = "webrtc", version = "=0.21.2", optional = true }
 tempfile = { version = "3.27", optional = true }
 
 [dev-dependencies]
@@ -135,3 +138,6 @@ name = "rtp"
 path = "benches/rtp.rs"
 harness = false
 required-features = ["rtp"]
+
+[patch.crates-io]
+librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }

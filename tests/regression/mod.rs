@@ -19,7 +19,20 @@ mod regression_20261203_080418_bound_session_ownership;
 mod regression_20261203_091411_pcm_codec_delay_and_deterministic_wav;
 #[path = "20261204_100018_rejectVulnerableCryptoGraph.rs"]
 mod regression_20261204_100018_reject_vulnerable_crypto_graph;
+#[cfg(feature = "ffmpeg")]
+#[path = "20261204_102949_boundMediaFutureStack.rs"]
+mod regression_20261204_102949_bound_media_future_stack;
+#[cfg(feature = "torrent")]
+#[path = "20261204_230405_preserveTorrentHashAdmission.rs"]
+mod regression_20261204_230405_preserve_torrent_hash_admission;
 
 #[cfg(feature = "ffmpeg")]
 #[path = "20261204_000213_rejectExistingConversionOutput.rs"]
 mod regression_20261204_000213_reject_existing_conversion_output;
+
+#[cfg(feature = "ffmpeg")]
+#[path = "20261205_001410_rejectRtpPortCollision.rs"]
+mod regression_20261205_001410_reject_rtp_port_collision;
+
+#[path = "20261205_003328_normalizeWindowsPackagePaths.rs"]
+mod regression_20261205_003328_normalize_windows_package_paths;
