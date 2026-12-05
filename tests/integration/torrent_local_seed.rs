@@ -820,6 +820,7 @@ async fn progressive_torrent_decodes_pcm_through_ffmpeg() {
     .expect("progressive FFmpeg deadline");
 }
 
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
 #[cfg(feature = "ffmpeg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn progressive_torrent_emits_vp8_and_opus_rtp() {

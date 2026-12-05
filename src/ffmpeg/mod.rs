@@ -72,8 +72,11 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     /// FFprobe executable.
     pub ffprobe: PathBuf,
-    /// Maximum subprocess runtime, including pipe draining. Admission and filesystem
-    /// preparation/publication/cleanup are outside this deadline.
+    /// Maximum subprocess runtime for finite operations.
+    /// Continuous PCM streaming uses this value as an I/O inactivity limit.
+    /// RTP encoding uses it as a media progress inactivity limit.
+    /// Admission and filesystem preparation/publication/cleanup are outside
+    /// these deadlines.
     pub timeout: Duration,
     /// Maximum captured stdout bytes.
     pub stdout_bytes: usize,
@@ -128,6 +131,103 @@ async fn capture(mut reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec
         output.extend_from_slice(&buffer[..count]);
     }
 }
+
+// All admitted subprocess operations retain their permit until
+// cooperative cancellation and direct-child reaping complete.
+async fn reap_failed_child<T>(child: &mut tokio::process::Child, result: &Result<T>) -> Result<()> {
+    if result.is_err() {
+        if child.try_wait()?.is_none() {
+            // A child can exit between try_wait and start_kill.
+            // Waiting below remains necessary in either case.
+            let _ = child.start_kill();
+        }
+
+        child.wait().await?;
+    }
+
+    Ok(())
+}
+
+// Streaming operations use an inactivity deadline for their
+// stdout consumer, followed by a bounded completion phase.
+async fn supervise_stream<T>(
+    child: &mut tokio::process::Child,
+    stderr: tokio::process::ChildStderr,
+    output: impl std::future::Future<Output = Result<T>>,
+    timeout: Duration,
+    stderr_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<T> {
+    let output_finished = CancellationToken::new();
+
+    let operation = async {
+        let (value, _stderr, status) = tokio::try_join!(
+            async {
+                let result = output.await;
+
+                output_finished.cancel();
+
+                result
+            },
+            async {
+                let capture = capture(stderr, stderr_bytes);
+
+                tokio::pin!(capture);
+
+                tokio::select! {
+                    biased;
+                    result = &mut capture => result,
+                    () = output_finished.cancelled() => {
+                        tokio::time::timeout(
+                            timeout,
+                            &mut capture,
+                        )
+                        .await
+                        .map_err(|_| Error::Timeout)?
+                    }
+                }
+            },
+            async {
+                let wait = child.wait();
+
+                tokio::pin!(wait);
+
+                tokio::select! {
+                    biased;
+                    result = &mut wait => result.map_err(Error::Io),
+                    () = output_finished.cancelled() => {
+                        tokio::time::timeout(
+                            timeout,
+                            &mut wait,
+                        )
+                        .await
+                        .map_err(|_| Error::Timeout)?
+                        .map_err(Error::Io)
+                    }
+                }
+            },
+        )?;
+
+        if !status.success() {
+            return Err(Error::Provider(format!(
+                "media subprocess exited with {status}"
+            )));
+        }
+
+        Ok(value)
+    };
+
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        result = operation => result,
+    };
+
+    reap_failed_child(child, &result).await?;
+
+    result
+}
+
 impl Ffmpeg {
     /// Validate configuration and create a shared process pool. No processes start.
     pub fn new(config: Config) -> Result<Self> {
@@ -198,10 +298,7 @@ impl Ffmpeg {
             Ok(Output { stdout })
         };
         let result = tokio::select! {biased;()=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(self.config.timeout,operation)=>r.map_err(|_|Error::Timeout).and_then(|r|r)};
-        if result.is_err() {
-            let _ = child.kill().await;
-            child.wait().await?;
-        }
+        reap_failed_child(&mut child, &result).await?;
         result
     }
     /// Probe all streams and container metadata. Rejects missing binaries, invalid
@@ -646,39 +743,21 @@ impl Ffmpeg {
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
 
-        let operation = async {
-            let (stats, _stderr, status) = tokio::try_join!(
-                forward_pcm(stdout, sink, options.chunk_bytes, frame_bytes,),
-                capture(stderr, self.config.stderr_bytes),
-                async { child.wait().await.map_err(Error::Io) },
-            )?;
-
-            if !status.success() {
-                return Err(Error::Provider(format!(
-                    "media subprocess exited with {status}"
-                )));
-            }
-
-            Ok(stats)
-        };
-
-        let result = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(
+        supervise_stream(
+            &mut child,
+            stderr,
+            forward_pcm(
+                stdout,
+                sink,
+                options.chunk_bytes,
+                frame_bytes,
                 self.config.timeout,
-                operation,
-            ) => result
-                .map_err(|_| Error::Timeout)
-                .and_then(|result| result),
-        };
-
-        if result.is_err() {
-            let _ = child.kill().await;
-            child.wait().await?;
-        }
-
-        result
+            ),
+            self.config.timeout,
+            self.config.stderr_bytes,
+            cancel,
+        )
+        .await
     }
 
     /// List compiled accelerators. This inventory does not claim device usability.
@@ -704,6 +783,7 @@ async fn forward_pcm(
     sink: &mut (impl tokio::io::AsyncWrite + Unpin),
     chunk_bytes: usize,
     frame_bytes: usize,
+    timeout: Duration,
 ) -> Result<PcmStreamStats> {
     use tokio::io::AsyncWriteExt;
 
@@ -712,14 +792,18 @@ async fn forward_pcm(
     let mut delivered = 0u64;
 
     loop {
-        let count = reader.read(&mut buffer[pending..]).await?;
+        let count = tokio::time::timeout(timeout, reader.read(&mut buffer[pending..]))
+            .await
+            .map_err(|_| Error::Timeout)??;
 
         if count == 0 {
             if pending != 0 {
                 return Err(Error::Invalid("PCM output is not frame-aligned".into()));
             }
 
-            sink.flush().await?;
+            tokio::time::timeout(timeout, sink.flush())
+                .await
+                .map_err(|_| Error::Timeout)??;
 
             return Ok(PcmStreamStats {
                 bytes: delivered,
@@ -735,7 +819,21 @@ async fn forward_pcm(
             continue;
         }
 
-        sink.write_all(&buffer[..aligned]).await?;
+        let mut written = 0;
+
+        while written < aligned {
+            let count = tokio::time::timeout(timeout, sink.write(&buffer[written..aligned]))
+                .await
+                .map_err(|_| Error::Timeout)??;
+
+            if count == 0 {
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::WriteZero,
+                )));
+            }
+
+            written += count;
+        }
 
         delivered = delivered
             .checked_add(aligned as u64)
@@ -915,7 +1013,8 @@ pub struct RtpEncode {
 }
 impl Ffmpeg {
     /// Emit real VP8/Opus RTP from a local file until EOF, duration, cancellation
-    /// or configured process timeout. Cancellation kills and reaps the child.
+    /// or configured media progress inactivity timeout.
+    /// Cancellation kills and reaps the child.
     /// Receivers own RTP/RTCP handling; no playback controls are implied by UDP.
     pub async fn rtp(
         &self,
@@ -946,6 +1045,35 @@ impl Ffmpeg {
     ) -> Result<()> {
         self.rtp_input((bridge.url().into(), "http,tcp,udp,rtp"), options, cancel)
             .await
+    }
+
+    async fn run_rtp_progress(&self, args: &[OsString], cancel: &CancellationToken) -> Result<()> {
+        let _permit = self.process_permit(cancel).await?;
+
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut child = Command::new(&self.config.ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdout = child.stdout.take().ok_or(Error::Task)?;
+        let stderr = child.stderr.take().ok_or(Error::Task)?;
+
+        supervise_stream(
+            &mut child,
+            stderr,
+            monitor_rtp_progress(stdout, self.config.timeout),
+            self.config.timeout,
+            self.config.stderr_bytes,
+            cancel,
+        )
+        .await
     }
 
     async fn rtp_input(
@@ -987,6 +1115,11 @@ impl Ffmpeg {
             "-v",
             "error",
             "-nostdin",
+            "-nostats",
+            "-stats_period",
+            "0.1",
+            "-progress",
+            "pipe:1",
             "-protocol_whitelist",
             protocols,
             "-format_whitelist",
@@ -1049,9 +1182,63 @@ impl Ffmpeg {
                 ]));
             }
         }
-        self.run(self.config.ffmpeg.as_os_str(), &args, cancel)
+        self.run_rtp_progress(&args, cancel).await
+    }
+}
+
+// Only advancing media timestamps renew the deadline.
+// Diagnostic traffic, duplicate timestamps and progress heartbeats
+// cannot keep a stalled encoder alive indefinitely.
+async fn monitor_rtp_progress(mut reader: impl AsyncRead + Unpin, timeout: Duration) -> Result<()> {
+    use tokio::time::{Instant, timeout_at};
+
+    const MAX_LINE_BYTES: usize = 4096;
+
+    let mut buffer = Box::new([0_u8; 4096]);
+    let mut line = Vec::with_capacity(256);
+    let mut last_timestamp = 0_i64;
+
+    let mut deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::Invalid("invalid RTP timeout".into()))?;
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+
+        let count = timeout_at(deadline, reader.read(buffer.as_mut()))
             .await
-            .map(|_| ())
+            .map_err(|_| Error::Timeout)??;
+
+        if count == 0 {
+            return Ok(());
+        }
+
+        for &byte in &buffer[..count] {
+            if byte == b'\n' {
+                if let Ok(value) = std::str::from_utf8(&line)
+                    && let Some(timestamp) =
+                        value.trim_end_matches('\r').strip_prefix("out_time_us=")
+                    && let Ok(timestamp) = timestamp.parse::<i64>()
+                    && timestamp > last_timestamp
+                {
+                    last_timestamp = timestamp;
+
+                    deadline = Instant::now()
+                        .checked_add(timeout)
+                        .ok_or_else(|| Error::Invalid("invalid RTP timeout".into()))?;
+                }
+
+                line.clear();
+            } else {
+                if line.len() >= MAX_LINE_BYTES {
+                    return Err(Error::Exhausted("RTP progress line"));
+                }
+
+                line.push(byte);
+            }
+        }
     }
 }
 
@@ -1121,3 +1308,101 @@ impl Drop for StagedOutput {
 /// Owned loopback RTP/RTCP destinations for FFmpeg encoding.
 #[cfg(feature = "rtp")]
 pub mod rtp_output;
+
+#[cfg(test)]
+mod rtp_progress_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn rtp_progress_advancing_timestamps_renew_deadline() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+
+        let timeout = Duration::from_millis(250);
+        let started = std::time::Instant::now();
+
+        let (result, ()) = tokio::join!(monitor_rtp_progress(reader, timeout), async {
+            for timestamp in 1..=8 {
+                writer
+                    .write_all(format!("out_time_us={timestamp}\nprogress=continue\n").as_bytes())
+                    .await
+                    .unwrap();
+
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+
+            writer.shutdown().await.unwrap();
+        });
+
+        result.unwrap();
+
+        assert!(started.elapsed() > timeout * 2);
+    }
+
+    #[tokio::test]
+    async fn rtp_progress_duplicate_timestamps_do_not_renew_deadline() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+
+        let timeout = Duration::from_millis(200);
+
+        let (result, ()) = tokio::join!(monitor_rtp_progress(reader, timeout), async {
+            for _ in 0..20 {
+                if writer
+                    .write_all(b"out_time_us=100\nprogress=continue\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        assert!(matches!(result, Err(Error::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn rtp_progress_silent_source_times_out() {
+        let (_writer, reader) = tokio::io::duplex(4096);
+
+        let result = monitor_rtp_progress(reader, Duration::from_millis(100)).await;
+
+        assert!(matches!(result, Err(Error::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn rtp_progress_rejects_oversized_lines() {
+        let data = vec![b'x'; 4097];
+
+        let result = monitor_rtp_progress(data.as_slice(), Duration::from_secs(1)).await;
+
+        assert!(matches!(result, Err(Error::Exhausted(_))));
+    }
+
+    #[tokio::test]
+    async fn rtp_progress_accepts_fragmented_reports() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+
+        let timeout = Duration::from_millis(300);
+
+        let (result, ()) = tokio::join!(monitor_rtp_progress(reader, timeout), async {
+            for timestamp in 1..=6 {
+                writer.write_all(b"out_time_").await.unwrap();
+
+                tokio::time::sleep(Duration::from_millis(30)).await;
+
+                writer
+                    .write_all(format!("us={timestamp}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+
+            writer.shutdown().await.unwrap();
+        });
+
+        result.unwrap();
+    }
+}

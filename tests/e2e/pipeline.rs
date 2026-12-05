@@ -512,3 +512,429 @@ async fn progressive_torrent_reaches_local_webrtc_receiver() {
     .await
     .expect("progressive WebRTC E2E deadline");
 }
+
+// Collect a bounded sample of real packets across replacement encoders.
+// The receiver retains its original peer connection throughout the test.
+#[derive(Debug)]
+struct LongStreamPacket {
+    mime: String,
+    sequence: u16,
+    timestamp: u32,
+    ssrc: u32,
+    payload_bytes: usize,
+}
+
+struct LongStreamEvents {
+    connected: tokio::sync::mpsc::Sender<()>,
+    gathered: tokio::sync::mpsc::Sender<()>,
+    packets: tokio::sync::mpsc::Sender<LongStreamPacket>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for LongStreamEvents {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            let _ = self.gathered.try_send(());
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            let _ = self.connected.try_send(());
+        }
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let tx = self.packets.clone();
+        let cancel = self.cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    event = track.poll() => event,
+                };
+
+                let Some(event) = event else {
+                    break;
+                };
+
+                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    let mime = track.codec(packet.header.ssrc).await.unwrap().mime_type;
+
+                    let sample = LongStreamPacket {
+                        mime,
+                        sequence: packet.header.sequence_number,
+                        timestamp: packet.header.timestamp,
+                        ssrc: packet.header.ssrc,
+                        payload_bytes: packet.payload.len(),
+                    };
+
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break,
+                        result = tx.send(sample) => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+struct TrackObservation {
+    packets: u64,
+    first_sequence: Option<u16>,
+    last_sequence: Option<u16>,
+    first_timestamp: Option<u32>,
+    last_timestamp: Option<u32>,
+    ssrc: Option<u32>,
+}
+
+impl TrackObservation {
+    fn observe(&mut self, packet: &LongStreamPacket) {
+        assert!(packet.payload_bytes > 0);
+
+        self.first_sequence.get_or_insert(packet.sequence);
+        self.first_timestamp.get_or_insert(packet.timestamp);
+
+        if let Some(ssrc) = self.ssrc {
+            assert_eq!(ssrc, packet.ssrc);
+        }
+
+        self.ssrc = Some(packet.ssrc);
+
+        if let Some(previous) = self.last_sequence {
+            let distance = packet.sequence.wrapping_sub(previous);
+
+            // Ignore duplicate or reordered packets without
+            // moving the observation backwards.
+            if distance == 0 || distance >= 0x8000 {
+                return;
+            }
+        }
+
+        if let Some(previous) = self.last_timestamp {
+            let distance = packet.timestamp.wrapping_sub(previous);
+
+            assert!(
+                distance < 0x8000_0000,
+                "RTP timestamp moved backwards: {previous} -> {}",
+                packet.timestamp
+            );
+        }
+
+        self.last_sequence = Some(packet.sequence);
+        self.last_timestamp = Some(packet.timestamp);
+        self.packets += 1;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prolonged_webrtc_cancellation_and_resume() {
+    ensure_crypto_provider();
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("long-stream.webm");
+
+        let generated = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-threads",
+                "1",
+                "-t",
+                "45",
+                "-c:v",
+                "libvpx",
+                "-c:a",
+                "libopus",
+                "-f",
+                "webm",
+            ])
+            .arg(&input)
+            .output()
+            .await
+            .unwrap();
+
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let idle_timeout = Duration::from_secs(3);
+
+        let media = Ffmpeg::new(MediaConfig {
+            timeout: idle_timeout,
+            processes: 1,
+            ..MediaConfig::default()
+        })
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+
+        let publisher = Arc::new(Publisher::new(PeerConfig::default()).unwrap());
+
+        let offer = publisher.offer(1).await.unwrap();
+
+        let mut media_engine = MediaEngine::default();
+
+        media_engine.register_default_codecs().unwrap();
+
+        let (connected, mut connection) = tokio::sync::mpsc::channel(1);
+
+        let (gathered_tx, mut gathered) = tokio::sync::mpsc::channel(1);
+
+        let (packets, mut received) = tokio::sync::mpsc::channel(256);
+
+        let receiver = PeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_handler(Arc::new(LongStreamEvents {
+                connected,
+                gathered: gathered_tx,
+                packets,
+                cancel: cancel.clone(),
+            }))
+            .with_udp_addrs(vec!["0.0.0.0:0"])
+            .build()
+            .await
+            .unwrap();
+
+        receiver
+            .set_remote_description(RTCSessionDescription::offer(offer).unwrap())
+            .await
+            .unwrap();
+
+        let answer = receiver.create_answer(None).await.unwrap();
+
+        receiver.set_local_description(answer).await.unwrap();
+
+        gathered.recv().await.unwrap();
+
+        publisher
+            .answer(1, receiver.local_description().await.unwrap().sdp)
+            .await
+            .unwrap();
+
+        connection.recv().await.unwrap();
+
+        let config = pipeline::Config {
+            output: OutputConfig {
+                video_bitrate: 100_000,
+                realtime: true,
+                ..OutputConfig::default()
+            },
+            video_timestamp_step: 9000,
+            ..pipeline::Config::default()
+        };
+
+        let mut session = pipeline::Session::new(&config).unwrap();
+
+        let mut audio = TrackObservation::default();
+        let mut video = TrackObservation::default();
+
+        let first_cancel = cancel.child_token();
+
+        let started = std::time::Instant::now();
+
+        // Segment 1: run beyond the former global deadline,
+        // then cancel while the encoder is still active.
+        {
+            let mut encoding = std::pin::pin!(session.run(
+                &media,
+                &publisher,
+                pipeline::Input::Local(&input),
+                &config,
+                &first_cancel,
+            ));
+
+            let interrupt = tokio::time::sleep(Duration::from_secs(12));
+
+            tokio::pin!(interrupt);
+
+            loop {
+                tokio::select! {
+                    result = &mut encoding => {
+                        panic!(
+                            "Encoder terminated before interruption: {result:?}"
+                        );
+                    }
+                    () = &mut interrupt => {
+                        first_cancel.cancel();
+
+                        let result = encoding.await;
+
+                        assert!(matches!(
+                            result,
+                            Err(streamforge_rs::Error::Cancelled)
+                        ));
+
+                        break;
+                    }
+                    packet = received.recv() => {
+                        let packet = packet.unwrap();
+
+                        match packet.mime.as_str() {
+                            "audio/opus" => audio.observe(&packet),
+                            "video/VP8" => video.observe(&packet),
+                            other => panic!("Unexpected codec: {other}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(started.elapsed() > idle_timeout * 3);
+        assert!(audio.packets > 100);
+        assert!(video.packets > 30);
+
+        println!(
+            "First segment: elapsed={:?}, audio={}, video={}",
+            started.elapsed(),
+            audio.packets,
+            video.packets
+        );
+
+        // Drain bounded in-flight packets before measuring
+        // the replacement encoder.
+        let drain = tokio::time::sleep(Duration::from_millis(500));
+
+        tokio::pin!(drain);
+
+        loop {
+            tokio::select! {
+                () = &mut drain => break,
+                packet = received.recv() => {
+                    let packet = packet.unwrap();
+
+                    match packet.mime.as_str() {
+                        "audio/opus" => audio.observe(&packet),
+                        "video/VP8" => video.observe(&packet),
+                        other => panic!("Unexpected codec: {other}"),
+                    }
+                }
+            }
+        }
+
+        let previous_audio = audio.packets;
+        let previous_video = video.packets;
+
+        let previous_audio_timestamp = audio.last_timestamp.unwrap();
+
+        let previous_video_timestamp = video.last_timestamp.unwrap();
+
+        // Verify that the cancelled encoder released the
+        // single available subprocess permit.
+        let metadata = tokio::time::timeout(Duration::from_secs(5), media.probe(&input, &cancel))
+            .await
+            .expect("process permit was not released")
+            .unwrap();
+
+        assert_eq!(metadata.tracks.len(), 2);
+
+        println!("Process permit reuse: verified");
+
+        let mut resumed_config = config.clone();
+
+        resumed_config.output.duration = Some(Duration::from_secs(20));
+
+        let second_cancel = cancel.child_token();
+
+        let resumed_started = std::time::Instant::now();
+
+        // Segment 2: replace FFmpeg, preserve publisher and
+        // continuity state, and resume at an explicit position.
+        {
+            let mut encoding = std::pin::pin!(session.resume(
+                &media,
+                &publisher,
+                pipeline::Input::Local(&input),
+                &resumed_config,
+                Duration::from_secs(12),
+                &second_cancel,
+            ));
+
+            loop {
+                tokio::select! {
+                    result = &mut encoding => {
+                        let stats = result.unwrap();
+
+                        assert!(stats.audio_packets > 100);
+                        assert!(stats.video_packets > 30);
+
+                        println!("Resumed pipeline stats: {stats:?}");
+
+                        break;
+                    }
+                    packet = received.recv() => {
+                        let packet = packet.unwrap();
+
+                        match packet.mime.as_str() {
+                            "audio/opus" => audio.observe(&packet),
+                            "video/VP8" => video.observe(&packet),
+                            other => panic!("Unexpected codec: {other}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(resumed_started.elapsed() > idle_timeout * 3);
+
+        assert!(audio.packets > previous_audio + 100);
+        assert!(video.packets > previous_video + 30);
+
+        let audio_advance = audio
+            .last_timestamp
+            .unwrap()
+            .wrapping_sub(previous_audio_timestamp);
+
+        let video_advance = video
+            .last_timestamp
+            .unwrap()
+            .wrapping_sub(previous_video_timestamp);
+
+        assert!(audio_advance > 48_000);
+        assert!(audio_advance < 48_000 * 30);
+
+        assert!(video_advance > 90_000);
+        assert!(video_advance < 90_000 * 30);
+
+        println!("Resumed duration: {:?}", resumed_started.elapsed());
+        println!("Total audio packets: {}", audio.packets);
+        println!("Total video packets: {}", video.packets);
+        println!("Audio timestamp advance: {audio_advance}");
+        println!("Video timestamp advance: {video_advance}");
+        println!("Total session duration: {:?}", started.elapsed());
+
+        assert_eq!(publisher.viewers().await, 1);
+
+        cancel.cancel();
+
+        publisher.shutdown().await.unwrap();
+        receiver.close().await.unwrap();
+
+        assert_eq!(publisher.viewers().await, 0);
+
+        println!("Publisher cleanup: verified");
+    })
+    .await
+    .expect("prolonged WebRTC session deadline");
+}

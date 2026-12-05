@@ -27,10 +27,10 @@ Default features are empty. `core` and root contract reexports are always availa
 | Feature / module | Responsibility |
 | --- | --- |
 | `http` | Sequential HTTP(S) sources with destination allowlists and DNS pinning |
-| `torrent` | librqbit metadata/readers, bounded whole-payload RAM storage, and `torrent::http` Range bridge |
-| `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, PCM excerpts, RTP output |
+| `torrent` | librqbit metadata/readers, bounded progressive piece storage, and `torrent::http` Range bridge |
+| `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, continuous PCM and RTP output |
 | `rtp` | Packet validation, segment/VP8 continuity and pacing |
-| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE and peer lifecycle |
+| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle and reusable media pipeline |
 | `full` | All five optional modules |
 
 ```rust,ignore
@@ -75,11 +75,44 @@ Applications must explicitly select the process TLS provider before WebRTC;
 `webrtc::install_ring_crypto_provider()` is an explicitly named startup helper.
 No constructor silently selects a process-wide provider.
 
-Torrent storage currently admits the whole payload into a shared logical RAM budget,
-which does not bound total RSS. Public discovery is opt-in and must not be selected
-for private magnets. Torrent-to-media examples materialize a local file before
-decoding. Progressive playback, a unified playback controller, DHT persistence,
-hardware fallback validation and feedback-driven WebRTC adaptation remain incomplete.
+The progressive torrent engine admits verified pieces into a bounded shared
+payload budget instead of allocating the complete torrent. The logical payload
+budget does not represent a bound on total process RSS. Public discovery is
+opt-in and must not be selected for private magnets.
+
+Torrent-to-media examples use the library-owned loopback HTTP Range bridge
+without materializing a complete intermediate media file.
+
+### Continuous media pipelines
+
+Finite FFmpeg operations retain a total subprocess deadline. Continuous PCM
+uses an I/O inactivity deadline, while RTP encoding uses an advancing media
+timestamp as its progress signal. The HTTP Range bridge limits header
+acquisition time and body I/O inactivity independently.
+
+With the `ffmpeg`, `rtp` and `webrtc` features enabled, applications can use
+`webrtc::pipeline::run` for independent encoding operations or retain a
+`webrtc::pipeline::Session` across sequential encoder segments.
+
+A retained session preserves RTP continuity state across encoder replacements.
+The consumer supplies the desired absolute media position to `Session::resume`
+and must use a fresh cancellation token after cancelling a previous operation.
+
+Recovery does not automatically estimate a playback checkpoint. The bounded
+`webrtc::pipeline::recover` helper retries explicitly replay-safe operations
+after timeouts and observes cooperative cancellation.
+
+Encoder progress is not a guarantee of remote packet delivery. RTP continuity
+does not guarantee gapless decoded audiovisual playback. A unified playback
+controller, DHT persistence, hardware fallback validation and feedback-driven
+WebRTC adaptation remain incomplete.
+
+### Distribution status
+
+The progressive torrent implementation currently depends on a locally patched
+librqbit source tree and a pinned librqbit-utp Git revision. These dependencies
+must have a registry-compatible distribution strategy before publishing the
+crate with its progressive torrent functionality.
 
 ## Development and release
 
