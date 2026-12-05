@@ -118,3 +118,13 @@ their pinned versions. Advisory databases and registry credentials are not cache
 Caches improve execution speed but never replace required tests or security
 checks. Only successful GitHub Actions results for the exact release commit
 are accepted as release quality evidence.
+
+### Exact workflow evidence
+
+Release validation checks the exact commit SHA, workflow run ID, run attempt
+and every required job. Missing platforms, incomplete responses and skipped
+or unsuccessful jobs block publication.
+
+Security validation explicitly checks the checked-out commit. Package
+validation and publication share Cargo download caches without sharing
+compiled target artifacts with the publishing job.

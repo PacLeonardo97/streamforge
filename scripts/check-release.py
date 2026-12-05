@@ -102,11 +102,16 @@ def validate_environment(data):
         raise ReleaseError("Configure prod Required reviewers in GitHub Settings before releasing")
 
 
-REQUIRED_WORKFLOWS = (
-    "ci.yml",
-    "security.yml",
-    "package.yml",
-)
+REQUIRED_WORKFLOWS = {
+    "ci.yml": {
+        "media (ubuntu-24.04, x86_64-unknown-linux-gnu)",
+        "media (ubuntu-24.04-arm, aarch64-unknown-linux-gnu)",
+        "media (macos-15, aarch64-apple-darwin)",
+        "media (windows-2022, x86_64-pc-windows-msvc)",
+    },
+    "security.yml": {"dependencies"},
+    "package.yml": {"package"},
+}
 
 
 def validate_workflow_runs(data, sha, workflow):
@@ -140,7 +145,55 @@ def validate_workflow_runs(data, sha, workflow):
     if run.get("conclusion") != "success":
         raise ReleaseError(f"Workflow did not succeed: {workflow}")
 
-    print(f"Verified successful {workflow} for {sha}")
+    run_id = run.get("id")
+    attempt = run.get("run_attempt")
+
+    if type(run_id) is not int or run_id <= 0:
+        raise ReleaseError(f"Invalid workflow run ID: {workflow}")
+
+    if type(attempt) is not int or attempt <= 0:
+        raise ReleaseError(f"Invalid workflow attempt: {workflow}")
+
+    return run
+
+
+def validate_workflow_jobs(data, workflow):
+    if not isinstance(data, dict):
+        raise ReleaseError(f"Invalid jobs response: {workflow}")
+
+    jobs = data.get("jobs")
+
+    if not isinstance(jobs, list):
+        raise ReleaseError(f"Missing workflow jobs: {workflow}")
+
+    if data.get("total_count") != len(jobs):
+        raise ReleaseError(f"Incomplete workflow jobs: {workflow}")
+
+    expected = REQUIRED_WORKFLOWS[workflow]
+    actual = set()
+
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise ReleaseError(f"Invalid workflow job: {workflow}")
+
+        name = job.get("name")
+
+        if not isinstance(name, str) or name in actual:
+            raise ReleaseError(f"Invalid or duplicate job: {workflow}")
+
+        actual.add(name)
+
+        if (
+            job.get("status") != "completed"
+            or job.get("conclusion") != "success"
+        ):
+            raise ReleaseError(f"Required job did not succeed: {name}")
+
+    if actual != expected:
+        raise ReleaseError(
+            f"Unexpected job matrix for {workflow}: "
+            f"expected {sorted(expected)}, got {sorted(actual)}"
+        )
 
 
 def validate_ci(sha, token, fetch=fetch_json):
@@ -157,13 +210,32 @@ def validate_ci(sha, token, fetch=fetch_json):
         "per_page": 1,
     })
 
+    base = f"https://api.github.com/repos/{REPOSITORY}/actions"
+
     for workflow in REQUIRED_WORKFLOWS:
-        url = (
-            f"https://api.github.com/repos/{REPOSITORY}"
-            f"/actions/workflows/{workflow}/runs?{query}"
+        url = f"{base}/workflows/{workflow}/runs?{query}"
+
+        run = validate_workflow_runs(
+            fetch(url, token=token), sha, workflow
         )
 
-        validate_workflow_runs(fetch(url, token=token), sha, workflow)
+        run_id = run["id"]
+        attempt = run["run_attempt"]
+
+        jobs_url = (
+            f"{base}/runs/{run_id}/attempts/"
+            f"{attempt}/jobs?per_page=100"
+        )
+
+        validate_workflow_jobs(
+            fetch(jobs_url, token=token),
+            workflow,
+        )
+
+        print(
+            f"Verified {workflow}, run {run_id}, "
+            f"attempt {attempt}, commit {sha}"
+        )
 
 
 def main():

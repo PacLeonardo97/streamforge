@@ -184,3 +184,13 @@ create a public GitHub Release during implementation without explicit approval.
 - Never bypass required checks to improve execution time.
 - Pin third-party CI actions to reviewed immutable commit SHAs.
 - Report cold-cache and warm-cache timings separately.
+
+### Release evidence integrity
+
+- Validate every required job in the exact workflow run attempt.
+- Require all four native platform jobs, the security job and the package job.
+- Reject incomplete, duplicate, missing, skipped or unsuccessful jobs.
+- Verify the checked-out commit before running release security checks.
+- Isolate non-PR concurrency groups by workflow run.
+- Share dependency download caches between package validation and publication.
+- Never restore compiled target artifacts in the privileged publishing job.
