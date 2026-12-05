@@ -39,3 +39,6 @@ mod regression_20261205_003328_normalize_windows_package_paths;
 
 #[path = "20261205_011100_allowOwnerReleaseApproval.rs"]
 mod regression_20261205_011100_allow_owner_release_approval;
+
+#[path = "20261205_022946_requireExactReleaseCommit.rs"]
+mod regression_20261205_022946_require_exact_release_commit;

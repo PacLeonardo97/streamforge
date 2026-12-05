@@ -55,7 +55,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
 ```
 Dedicated local dependency security validation is conditional on the current task's dependency changes, as defined below. When triggered, refresh the advisory database and run `cargo audit` and `cargo deny --all-features check`; include separate checked-in development lockfiles when affected. Ordinary source, refactoring, documentation and bug-fix tasks that leave the dependency graph unchanged do not require these additional local audit commands.
 
-`scripts/quality.sh` remains the complete CI/release gate, including unconditional security checks. CI, scheduled security and release jobs must continue running their existing security gates regardless of whether a change modifies dependencies. For ordinary local work, run the applicable functional commands above rather than invoking the complete CI script solely as a default. An explicitly requested complete CI/release validation still includes all security checks.
+`scripts/quality-full.sh` remains the complete local quality gate, including unconditional security checks. CI, scheduled security and release jobs must continue running their existing security gates regardless of whether a change modifies dependencies. For ordinary local work, run the applicable functional commands above rather than invoking the complete CI script solely as a default. An explicitly requested complete CI/release validation still includes all security checks.
 
 Use cargo-audit 0.23.0 and cargo-deny 0.22.2, matching CI. Check versions and PATH before installing; do not duplicate an already available required version. No Git hooks or additional validation framework are required. Determine the trigger from changes made by the current task, including dependency features/sources and lockfile resolution; unrelated pre-existing changes do not by themselves turn a documentation task into a dependency task.
 
@@ -161,3 +161,36 @@ Use the existing `prod` environment and `CARGO_REGISTRY_TOKEN` secret unchanged.
 Only a manually dispatched `vX.Y.Z` tag on main ancestry may publish after required
 quality gates and environment approval. Never execute real cargo publication or
 create a public GitHub Release during implementation without explicit approval.
+
+
+## CI/CD Performance and Release Reuse
+
+- Run functional CI on Linux x86_64, Linux ARM64, macOS ARM64 and Windows x86_64.
+- Run CI, security and package validation on pull requests and pushes to main.
+- Cancel superseded pull request runs without cancelling active releases.
+- Cache Cargo dependencies and compatible compilation artifacts.
+- Isolate caches by operating system, architecture, toolchain and dependency graph.
+- Cache pinned cargo-audit and cargo-deny binaries, not advisory databases.
+- Never treat a cache hit as proof that a quality gate passed.
+- Run the complete feature isolation matrix and package validation on Linux x86_64.
+- Reuse successful workflow results only for the exact release commit SHA.
+- Require successful main push runs for CI, security and package validation.
+- Reject missing, pending, failed, cancelled or mismatched workflow results.
+- Recheck dependency security before publication.
+- Do not repeat the four-platform functional matrix during publication.
+- Run exactly one cargo publish dry run in the release workflow.
+- Preserve manual prod approval and owner self-approval.
+- Never cache registry tokens or other credentials.
+- Never bypass required checks to improve execution time.
+- Pin third-party CI actions to reviewed immutable commit SHAs.
+- Report cold-cache and warm-cache timings separately.
+
+### Release evidence integrity
+
+- Validate every required job in the exact workflow run attempt.
+- Require all four native platform jobs, the security job and the package job.
+- Reject incomplete, duplicate, missing, skipped or unsuccessful jobs.
+- Verify the checked-out commit before running release security checks.
+- Isolate non-PR concurrency groups by workflow run.
+- Share dependency download caches between package validation and publication.
+- Never restore compiled target artifacts in the privileged publishing job.

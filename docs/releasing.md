@@ -67,14 +67,20 @@ version fails immediately. Dispatching the workflow from an arbitrary feature
 branch cannot reach the publishing step.
 
 The read-only preflight checks the existing prod reviewer rules, tag ancestry,
-version/metadata and crates.io. It then invokes the same four-platform native CI
-workflow used by pushes/PRs, without inheriting registry secrets. CI includes
-security, regressions, integration/E2E, examples, all 32 feature subset checks and
-package/archive validation. Any failure blocks publication.
+version/metadata and crates.io. It also requires successful CI, security and
+package workflow runs from a main push for the exact release commit SHA.
+
+Functional CI runs on four native platforms. Package validation checks all
+32 feature subsets and the self-contained crate archive on Linux x86_64.
+The release workflow reuses these successful results rather than repeating
+the four-platform matrix.
+
+Dependency security is checked again before deployment approval.
+Missing, pending, failed or mismatched workflow results block publication.
 
 A successful validation queues the **publish** job for prod reviewer approval.
 After approval it rechecks the tag, version, protection rules and registry, verifies
-the self-contained package and runs `cargo publish --dry-run --all-features --locked`.
+the previous quality results and runs `cargo publish --dry-run --all-features --locked`.
 Only the next step receives `CARGO_REGISTRY_TOKEN` and runs real `cargo publish`.
 No other job or artifact receives the registry token. The workflow-wide concurrency
 group serializes publication attempts, and duplicate versions are rejected again
@@ -101,3 +107,24 @@ republish**. The duplicate check intentionally blocks a repeat. Verify the publi
 crate and approved tag, then obtain explicit approval to create/associate only the
 GitHub Release. Token errors, HTTP failures and missing environment protections must
 be corrected through the normal owner process; never disable validation to retry.
+
+
+## CI cache policy
+
+Cargo dependency and compilation caches are isolated by platform, architecture,
+toolchain and dependency configuration. Security tool binaries are cached by
+their pinned versions. Advisory databases and registry credentials are not cached.
+
+Caches improve execution speed but never replace required tests or security
+checks. Only successful GitHub Actions results for the exact release commit
+are accepted as release quality evidence.
+
+### Exact workflow evidence
+
+Release validation checks the exact commit SHA, workflow run ID, run attempt
+and every required job. Missing platforms, incomplete responses and skipped
+or unsuccessful jobs block publication.
+
+Security validation explicitly checks the checked-out commit. Package
+validation and publication share Cargo download caches without sharing
+compiled target artifacts with the publishing job.

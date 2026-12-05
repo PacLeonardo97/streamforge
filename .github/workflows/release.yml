@@ -33,14 +33,14 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
           CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment
-  quality:
+        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment --check-ci
+  security:
     needs: validate_ref
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/security.yml
     permissions:
       contents: read
   publish:
-    needs: [validate_ref, quality]
+    needs: [validate_ref, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
@@ -59,16 +59,23 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config
+      - name: Restore Cargo downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
       - name: Recheck release immediately before publication
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
           CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment
-      - name: Verify exactly one self-contained package and dry run
-        run: |
-          python3 scripts/check-package.py
-          cargo publish --dry-run --all-features --locked
+        run: python3 scripts/check-release.py --version "$REQUESTED_VERSION" --check-ref --check-registry --check-environment --check-ci
+      - name: Verify release dry run
+        run: cargo publish --dry-run --all-features --locked
       - name: Publish exactly one crate
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
