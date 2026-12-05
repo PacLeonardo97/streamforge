@@ -54,3 +54,7 @@ mod regression_20261205_044330_bound_progressive_piece_cache;
 #[cfg(feature = "torrent")]
 #[path = "20261205_044508_readProgressiveTorrentRanges.rs"]
 mod regression_20261205_044508_read_progressive_torrent_ranges;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_145414_joinRangeBridgeCleanup.rs"]
+mod regression_20261205_145414_join_range_bridge_cleanup;

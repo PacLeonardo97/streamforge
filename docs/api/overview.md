@@ -53,7 +53,7 @@ Stderr is not exposed in errors to avoid leaking input credentials or paths.
 `Encode` rejects explicitly incompatible WebM/MP4 policies before spawning. A copied
 stream's actual compatibility still requires FFmpeg validation. Missing encoders
 return errors; no codec substitution is silent. `compiled_accelerators` is only
-inventory. The current implementation always uses software encoders.
+inventory. `ffmpeg::hardware::Manager` additionally validates exact video configurations through generated encode/decode probes before selecting an encoder. Ordinary `Ffmpeg::convert` retains its software behavior. See ADR 0008 for evidence and fallback limits.
 
 `Continuity` rewrites one ordered RTP track without allocation. Input ordering is
 the caller's responsibility; it does not implement a jitter buffer. VP8 PictureID
@@ -89,3 +89,42 @@ remain trusted/stable during the operation. Unsupported hard links return an I/O
 error with no unsafe replacing/copying fallback. Subprocess timeout does not cover
 filesystem preparation, publication or cleanup, and there is no output disk-byte
 quota. See [the bug validation record](../validation/20261204-existing-output.md) for reproduction and checks.
+
+
+## Playback and live Opus additions
+
+With `ffmpeg,rtp,webrtc`, `webrtc::playback::Controller::open` probes a local file
+or owned Range bridge and creates one serialized worker. `play`, `pause`,
+`resume(ResumePoint)`, `seek`, `volume` and `stop` use a bounded command queue.
+Pause/seek/volume/stop acknowledge after the prior encoder/forwarder has joined.
+Invalid commands are rejected before interrupting a working segment. State events
+use a coalescing watch channel. Explicit shutdown joins the worker; the publisher
+and bridge retain their consumer-owned shutdown responsibilities.
+
+`pipeline::Session::progress()` returns a cloneable live handle. Its snapshot
+separates requested position, nominal source-timestamp publisher acceptance,
+unknown encoder-processed position and unknown remote-rendered position. Enabled
+tracks must both be observed before a conservative checkpoint exists. RTP wrap
+and backwards observations are handled before continuity rewrite. Resuming with
+`LastAccepted` explicitly permits replay of the checkpoint access unit; select an
+absolute position when the consumer owns a more precise checkpoint. No automatic
+retry of arbitrary failures is performed; failed playback requires explicit
+resume and remains subject to the finite replacement budget.
+
+`ffmpeg::ogg_opus::OggOpusReader` extracts incremental compressed Opus packets
+with CRC/header/sequence/continuation validation, sample duration, pre-skip and EOS
+trimming. It supports one Opus v1 mapping-family-0 mono/stereo stream; unsupported
+mapping, chaining and multiplexing fail explicitly. Interrupted reads terminate
+the instance. Pull reads provide backpressure; logical packet budgets do not
+represent process RSS limits. Packet timing validates framing, not codec payload
+decodability. References: [Ogg](https://www.rfc-editor.org/rfc/rfc3533),
+[Ogg Opus](https://www.rfc-editor.org/rfc/rfc7845),
+[Opus packet framing](https://www.rfc-editor.org/rfc/rfc6716).
+
+`Ffmpeg::opus_stream` and `opus_stream_bridge` supervise a real encoder and deliver
+packets through a caller-owned bounded channel. Slow or closed sinks, malformed
+output, cancellation and process failures cause joined cleanup. The output
+configuration controls channels, bitrate, coded frame duration, threads, seek,
+gain and native-rate reading. Coded duration and presentation duration differ;
+a remote raw-Opus transport does not carry Ogg trim metadata automatically.
+`opus_stream_reader` accepts a bounded sequential provider pipe and explicitly rejects seek. The Soundbar production migration remains pending.

@@ -520,3 +520,7 @@ pub fn install_ring_crypto_provider() -> Result<()> {
 /// Supervised FFmpeg-to-WebRTC media delivery.
 #[cfg(all(feature = "ffmpeg", feature = "rtp"))]
 pub mod pipeline;
+
+/// Serialized playback controls over persistent RTP/WebRTC sessions.
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+pub mod playback;

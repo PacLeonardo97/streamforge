@@ -4,8 +4,12 @@ Original streamforge-rs code is Copyright (c) 2026 Leonardo Pacheco, MIT license
 Dependencies and external tools retain their own licenses. This project does not
 relicense, vendor, or modify the reference application's UNLICENSED code.
 
-The source crate references registry dependencies; Cargo obtains their source and
-license files separately. Binary distributors must retain each dependency's notices
+The repository includes modified Apache-2.0 librqbit source under `vendor/librqbit`,
+based on upstream revision `4309d38769ef93f6ee4f01a1ab147009a197fa8f`.
+Its copyright remains with the upstream authors, including Igor Katson; preserve
+its license and `STREAMFORGE-MODIFICATIONS.md` notices. This is not an official
+upstream release. Other source dependencies are obtained by Cargo from their
+configured registry or Git source. Binary distributors must retain each dependency's notices
 and meet its applicable redistribution requirements. This is not a declaration that
 all linked dependencies are MIT licensed. Inspect the exact Cargo.lock and run
 `cargo deny --all-features check` for the graph being distributed.
@@ -44,10 +48,20 @@ The primary runtime dependencies include Tokio (MIT), tokio-util (MIT), thiserro
 and webrtc (MIT OR Apache-2.0). This overview does not replace the transitive graph
 review, especially for target-specific native libraries and cryptographic code.
 
-The 2026-12-04 security update uses webrtc/DTLS 0.17.3 and crypto-bigint 0.7.11.
-The upgraded graph passes the existing license policy without new exceptions.
-Two vulnerability advisories remain blocking; see
-[the dependency investigation](docs/security/20261204-dependency-audit.md).
+The lockfile inspected on 2026-12-05 resolves webrtc and rtc 0.21.2,
+librqbit-core 9.1.0, locally modified librqbit 9.1.0, and librqbit-utp 0.7.0
+from upstream Git revision `06e1c53c8df6edb2830d6aab64a6d4bed8479908`.
+The UTP source is Apache-2.0 and updates its ringbuf requirement to 0.5.2;
+the current lockfile resolves ringbuf 0.5.3. These statements describe resolved
+versions and provenance, not a fresh complete security or license audit.
+The [2026-12-04 dependency investigation](docs/security/20261204-dependency-audit.md)
+is historical evidence and must not be treated as the current graph's audit.
+The [distribution blockers](docs/architecture/distribution-blockers.md) explain
+why these local dependency overrides do not currently produce a valid registry
+package. Redistribution of modified Apache-2.0 sources must preserve attribution,
+provide the license, identify modifications and preserve any applicable NOTICE
+requirements; the upstream license notice alone is not a substitute for supplying
+the complete Apache-2.0 license text with a distribution.
 
 FFmpeg/FFprobe are external executables and are not bundled. Their builds may have
 LGPL/GPL and codec-specific obligations; review the exact binaries you distribute.

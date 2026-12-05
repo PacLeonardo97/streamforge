@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add configuration-specific hardware evidence, bounded runtime probes/cache and
+  controlled encoder selection while preserving atomic conversion output ownership.
+- Add persistent-session delivery checkpoints and serialized WebRTC playback controls
+  with explicit resume semantics, bounded replacement admission and joined shutdown.
+- Add bounded incremental Ogg/Opus framing, presentation timing and supervised live
+  Opus output to bounded consumer queues.
+- Record the reproduced vendor-dependent archive verification blocker; publication
+  remains blocked until indispensable engine/UTP changes have a registry strategy.
+
 - Add JPEG thumbnails, owned-bridge probing and configurable WebRTC media ordering
   and stream IDs for local consumer integration; preserve reusable peer cleanup.
 - Move bounded media pipe buffers off async future state and retain a dedicated

@@ -144,3 +144,13 @@ librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e
 
 [patch.crates-io.librqbit]
 path = "vendor/librqbit"
+
+[[test]]
+name = "playback_e2e"
+path = "tests/e2e/playback.rs"
+required-features = ["webrtc", "ffmpeg", "rtp"]
+
+[[test]]
+name = "ogg_opus"
+path = "tests/integration/ogg_opus.rs"
+required-features = ["ffmpeg"]

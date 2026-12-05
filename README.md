@@ -18,9 +18,12 @@ cargo add streamforge-rs --features webrtc
 cargo add streamforge-rs --features full
 ```
 
-Version 0.1.0 is prepared locally; these registry commands become available only
-after an explicitly approved publication. For local development use a path
-pointing at this repository's root Cargo.toml.
+Soundbar already consumes a registry 0.1.0 package. This checkout contains
+unreleased additions beyond that package; the installation commands do not make
+those additions available. Local development requires this checkout and the
+consumer-root backend overrides documented in the distribution blocker record.
+A new version and successful standalone package verification are required before
+an explicitly approved publication.
 
 Default features are empty. `core` and root contract reexports are always available.
 
@@ -28,9 +31,9 @@ Default features are empty. `core` and root contract reexports are always availa
 | --- | --- |
 | `http` | Sequential HTTP(S) sources with destination allowlists and DNS pinning |
 | `torrent` | librqbit metadata/readers, bounded progressive piece storage, and `torrent::http` Range bridge |
-| `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, continuous PCM and RTP output |
+| `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, continuous PCM/Opus, validated hardware selection and RTP output |
 | `rtp` | Packet validation, segment/VP8 continuity and pacing |
-| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle and reusable media pipeline |
+| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle, reusable media pipeline and serialized playback |
 | `full` | All five optional modules |
 
 ```rust,ignore

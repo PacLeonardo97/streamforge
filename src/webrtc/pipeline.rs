@@ -81,6 +81,82 @@ impl Config {
     }
 }
 
+/// Bounded latest-value observation of a pipeline session.
+#[derive(Clone)]
+pub struct Progress {
+    receiver: tokio::sync::watch::Receiver<ProgressSnapshot>,
+}
+impl Progress {
+    /// Read the latest observation without waiting or retaining event history.
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        *self.receiver.borrow()
+    }
+}
+
+/// Local delivery observations, never confirmation of remote rendering.
+///
+/// Positions map elapsed original RTP timestamps to the requested segment seek.
+/// FFmpeg preroll and timestamp offsets can prevent sample-exact positioning.
+/// Video advances only after an accepted marker packet; this does not prove that
+/// preceding packets reached a viewer. Resume may replay the checkpoint frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    /// Changes when a new encoder segment starts, including seek/recovery.
+    pub generation: u64,
+    /// Absolute source position requested for this segment.
+    pub requested: Duration,
+    /// Last video access-unit timestamp accepted by the local publisher.
+    pub video_accepted: Option<Duration>,
+    /// Last audio packet timestamp accepted by the local publisher.
+    pub audio_accepted: Option<Duration>,
+    /// Encoder processing is not observed by this pipeline.
+    pub encoder_processed: Option<Duration>,
+    /// Remote rendering is not observed by this pipeline.
+    pub remote_rendered: Option<Duration>,
+    /// Whether video is required for a conservative checkpoint.
+    pub video_enabled: bool,
+    /// Whether audio is required for a conservative checkpoint.
+    pub audio_enabled: bool,
+}
+impl ProgressSnapshot {
+    /// Earliest accepted enabled-track timestamp; unknown until all enabled
+    /// tracks have observations. This is a local handoff checkpoint, not an
+    /// exact seek point or a replay-free recovery guarantee.
+    pub fn checkpoint(&self) -> Option<Duration> {
+        match (self.video_enabled, self.audio_enabled) {
+            (true, true) => Some(self.video_accepted?.min(self.audio_accepted?)),
+            (true, false) => self.video_accepted,
+            (false, true) => self.audio_accepted,
+            (false, false) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TimestampProgress {
+    last: Option<u32>,
+    ticks: u64,
+}
+impl TimestampProgress {
+    fn accepted(&mut self, timestamp: u32, clock: u32) -> Option<Duration> {
+        if let Some(last) = self.last {
+            let delta = timestamp.wrapping_sub(last);
+            // RTP ordering is unambiguous only within half the timestamp space.
+            if delta >= (1_u32 << 31) {
+                return None;
+            }
+            self.ticks = self.ticks.checked_add(u64::from(delta))?;
+        }
+        self.last = Some(timestamp);
+        Some(
+            Duration::from_secs(self.ticks / u64::from(clock))
+                + Duration::from_nanos(
+                    (self.ticks % u64::from(clock)) * 1_000_000_000 / u64::from(clock),
+                ),
+        )
+    }
+}
+
 /// Persistent RTP continuity for sequential encoding segments.
 ///
 /// Retain one session per publisher and logical media stream.
@@ -94,6 +170,7 @@ pub struct Session {
     audio: Option<Continuity>,
     video_timestamp_step: u32,
     audio_timestamp_step: u32,
+    progress: tokio::sync::watch::Sender<ProgressSnapshot>,
 }
 
 impl Session {
@@ -113,12 +190,21 @@ impl Session {
             None
         };
 
+        let (progress, _) = tokio::sync::watch::channel(ProgressSnapshot::default());
         Ok(Self {
+            progress,
             video,
             audio,
             video_timestamp_step: config.video_timestamp_step,
             audio_timestamp_step: config.audio_timestamp_step,
         })
+    }
+
+    /// Observe progress while run/resume holds the mutable session borrow.
+    pub fn progress(&self) -> Progress {
+        Progress {
+            receiver: self.progress.subscribe(),
+        }
     }
 
     fn validate(&self, config: &Config) -> Result<()> {
@@ -313,6 +399,19 @@ async fn run_segment(
     }
 
     let output = RtpOutput::bind(config.output.clone()).await?;
+    let generation = session
+        .progress
+        .borrow()
+        .generation
+        .checked_add(1)
+        .ok_or(Error::Exhausted("pipeline generation"))?;
+    session.progress.send_replace(ProgressSnapshot {
+        generation,
+        requested: config.output.seek.unwrap_or_default(),
+        video_enabled: config.output.video,
+        audio_enabled: config.output.audio,
+        ..ProgressSnapshot::default()
+    });
 
     // Each replacement encoder has its own RTP timestamp origin.
     // Preserve output identity while rebasing the incoming segment.
@@ -334,6 +433,7 @@ async fn run_segment(
         session.video.as_mut(),
         96,
         &forward_cancel,
+        &session.progress,
     );
 
     let audio = forward(
@@ -343,6 +443,7 @@ async fn run_segment(
         session.audio.as_mut(),
         111,
         &forward_cancel,
+        &session.progress,
     );
 
     let forwarding = async {
@@ -438,7 +539,6 @@ async fn supervise(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward(
     socket: Option<&UdpSocket>,
     publisher: &Publisher,
@@ -446,6 +546,7 @@ async fn forward(
     continuity: Option<&mut Continuity>,
     payload_type: u8,
     cancel: &CancellationToken,
+    progress: &tokio::sync::watch::Sender<ProgressSnapshot>,
 ) -> Result<u64> {
     let Some(socket) = socket else {
         cancel.cancelled().await;
@@ -455,6 +556,7 @@ async fn forward(
     let continuity = continuity.ok_or(Error::Task)?;
     let mut bytes = [0_u8; 1501];
     let mut packets = 0_u64;
+    let mut timestamps = TimestampProgress::default();
 
     loop {
         let count = tokio::select! {
@@ -473,6 +575,8 @@ async fn forward(
             return Err(Error::Invalid("unexpected RTP payload type".into()));
         }
 
+        let timestamp = Packet::parse(&bytes[..count])?.timestamp();
+        let complete = matches!(track, Track::Audio) || bytes[1] & 0x80 != 0;
         continuity.rewrite(&mut bytes[..count])?;
 
         tokio::select! {
@@ -481,6 +585,23 @@ async fn forward(
             result = publisher.send(track, &bytes[..count]) => {
                 result?;
             }
+        }
+
+        let clock = if matches!(track, Track::Video) {
+            90_000
+        } else {
+            48_000
+        };
+        if let Some(elapsed) = timestamps.accepted(timestamp, clock)
+            && complete
+        {
+            progress.send_modify(|snapshot| {
+                let position = snapshot.requested.checked_add(elapsed);
+                match track {
+                    Track::Video => snapshot.video_accepted = position,
+                    Track::Audio => snapshot.audio_accepted = position,
+                }
+            });
         }
 
         packets = packets
@@ -874,5 +995,95 @@ mod recovery_tests {
         );
 
         assert_eq!(&resumed[8..12], &second[8..12]);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_progress_handles_wrap_and_reordering() {
+        let mut progress = TimestampProgress::default();
+        assert_eq!(
+            progress.accepted(u32::MAX - 47_999, 48_000),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(progress.accepted(0, 48_000), Some(Duration::from_secs(1)));
+        assert_eq!(progress.accepted(u32::MAX, 48_000), None);
+        assert_eq!(
+            progress.accepted(48_000, 48_000),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            progress.accepted(48_000, 48_000),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn checkpoint_requires_each_enabled_track_and_uses_slowest() {
+        let mut snapshot = ProgressSnapshot {
+            video_enabled: true,
+            audio_enabled: true,
+            video_accepted: Some(Duration::from_secs(4)),
+            ..Default::default()
+        };
+        assert_eq!(snapshot.checkpoint(), None);
+        snapshot.audio_accepted = Some(Duration::from_secs(3));
+        assert_eq!(snapshot.checkpoint(), Some(Duration::from_secs(3)));
+        snapshot.audio_enabled = false;
+        assert_eq!(snapshot.checkpoint(), Some(Duration::from_secs(4)));
+        snapshot.video_enabled = false;
+        assert_eq!(snapshot.checkpoint(), None);
+        assert_eq!(snapshot.encoder_processed, None);
+        assert_eq!(snapshot.remote_rendered, None);
+    }
+
+    #[tokio::test]
+    async fn progress_handle_retains_checkpoint_after_joined_cancellation() {
+        let session = Session::new(&Config::default()).unwrap();
+        let handle = session.progress();
+        session.progress.send_replace(ProgressSnapshot {
+            generation: 1,
+            requested: Duration::from_secs(10),
+            video_enabled: true,
+            audio_enabled: false,
+            video_accepted: Some(Duration::from_secs(11)),
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let encoder = cancel.child_token();
+        let forwarder = CancellationToken::new();
+        cancel.cancel();
+        let result = supervise(
+            async {
+                encoder.cancelled().await;
+                Err(Error::Cancelled)
+            },
+            async {
+                forwarder.cancelled().await;
+                Ok(Stats::default())
+            },
+            &encoder,
+            &forwarder,
+            &cancel,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(
+            handle.snapshot().checkpoint(),
+            Some(Duration::from_secs(11))
+        );
+        session.progress.send_replace(ProgressSnapshot {
+            generation: 2,
+            requested: Duration::from_secs(2),
+            video_enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(handle.snapshot().generation, 2);
+        assert_eq!(handle.snapshot().requested, Duration::from_secs(2));
+        assert_eq!(handle.snapshot().checkpoint(), None);
     }
 }

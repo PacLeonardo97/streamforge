@@ -104,6 +104,17 @@ pub struct Ffmpeg {
     config: Config,
     permits: Arc<Semaphore>,
 }
+struct ProcessOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: std::process::ExitStatus,
+}
+
+struct ConversionAttempt {
+    result: Result<()>,
+    unavailable: bool,
+}
+
 /// A successful bounded process result. Diagnostics are deliberately not returned.
 pub struct Output {
     /// Captured stdout, bounded by configuration.
@@ -272,6 +283,23 @@ impl Ffmpeg {
         args: &[OsString],
         cancel: &CancellationToken,
     ) -> Result<Output> {
+        let output = self.run_admitted_detailed(program, args, cancel).await?;
+        if !output.status.success() {
+            return Err(Error::Provider(format!(
+                "media subprocess exited with {}",
+                output.status
+            )));
+        }
+        Ok(Output {
+            stdout: output.stdout,
+        })
+    }
+    async fn run_admitted_detailed(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        cancel: &CancellationToken,
+    ) -> Result<ProcessOutput> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -285,17 +313,16 @@ impl Ffmpeg {
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
         let operation = async {
-            let (stdout, _stderr, status) = tokio::try_join!(
+            let (stdout, stderr, status) = tokio::try_join!(
                 capture(stdout, self.config.stdout_bytes),
                 capture(stderr, self.config.stderr_bytes),
                 async { child.wait().await.map_err(Error::Io) }
             )?;
-            if !status.success() {
-                return Err(Error::Provider(format!(
-                    "media subprocess exited with {status}"
-                )));
-            }
-            Ok(Output { stdout })
+            Ok(ProcessOutput {
+                stdout,
+                stderr,
+                status,
+            })
         };
         let result = tokio::select! {biased;()=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(self.config.timeout,operation)=>r.map_err(|_|Error::Timeout).and_then(|r|r)};
         reap_failed_child(&mut child, &result).await?;
@@ -393,6 +420,18 @@ impl Ffmpeg {
         options: &Encode,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.convert_selected(input, output, options, None, cancel)
+            .await?
+            .result
+    }
+    async fn convert_selected(
+        &self,
+        input: &Path,
+        output: &Path,
+        options: &Encode,
+        plan: Option<&hardware::Plan>,
+        cancel: &CancellationToken,
+    ) -> Result<ConversionAttempt> {
         options.validate()?;
         let input = local_input(input).await?;
         let output = absolute_output(output).await?;
@@ -421,6 +460,9 @@ impl Ffmpeg {
             "-format_whitelist",
             "matroska,webm,mov,mp3,wav,ogg,flac,aac,avi,mpegts",
         ]);
+        if let Some(plan) = plan {
+            args.extend(plan.input_args());
+        }
         if let Some(seek) = options.seek {
             args.extend(words(&["-ss", &seek.as_secs_f64().to_string()]));
         }
@@ -431,10 +473,13 @@ impl Ffmpeg {
         }
         args.extend(words(&[
             "-c:v",
-            options.video.name(),
+            plan.map_or(options.video.name(), |plan| plan.encoder),
             "-c:a",
             options.audio.name(),
         ]));
+        if let Some(plan) = plan {
+            args.extend(plan.output_args());
+        }
         if let Some(threads) = options.threads {
             args.extend(words(&["-threads", &threads.to_string()]));
         }
@@ -446,9 +491,19 @@ impl Ffmpeg {
         }
         args.extend(words(&["-f", options.container.name()]));
         args.push(staged_file.clone().into_os_string());
+        let mut unavailable = false;
         let result = async {
-            self.run_admitted(self.config.ffmpeg.as_os_str(), &args, cancel)
+            let process = self
+                .run_admitted_detailed(self.config.ffmpeg.as_os_str(), &args, cancel)
                 .await?;
+            if !process.status.success() {
+                unavailable =
+                    plan.is_some_and(|p| hardware::backend_unavailable(&process.stderr, p.backend));
+                return Err(Error::Provider(format!(
+                    "media subprocess exited with {}",
+                    process.status
+                )));
+            }
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -468,7 +523,10 @@ impl Ffmpeg {
         }
         .await;
         staging.close().await?;
-        result
+        Ok(ConversionAttempt {
+            result,
+            unavailable,
+        })
     }
     /// Generate a single PNG thumbnail at a configured position, bounded in memory.
     pub async fn thumbnail(
@@ -903,7 +961,7 @@ impl AudioCodec {
     }
 }
 /// Explicit output container.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     /// VP8/Opus.
     Webm,
@@ -1406,3 +1464,12 @@ mod rtp_progress_tests {
         result.unwrap();
     }
 }
+
+/// Validated hardware inventory, bounded probes and controlled encoder selection.
+pub mod hardware;
+
+/// Bounded incremental Ogg/Opus framing and presentation timing.
+pub mod ogg_opus;
+
+/// Controlled live Opus encoding and bounded compressed-packet delivery.
+pub mod opus_stream;
