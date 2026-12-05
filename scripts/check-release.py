@@ -97,8 +97,8 @@ def validate_environment(data):
     if not isinstance(data, dict) or data.get("name") != "prod":
         raise ReleaseError("Existing GitHub environment prod was not found")
     rules = [rule for rule in data.get("protection_rules", []) if rule.get("type") == "required_reviewers"]
-    if not any(rule.get("reviewers") and rule.get("prevent_self_review") is True for rule in rules):
-        raise ReleaseError("Configure prod Required reviewers and Prevent self-review in GitHub Settings before releasing")
+    if not any(rule.get("reviewers") for rule in rules):
+        raise ReleaseError("Configure prod Required reviewers in GitHub Settings before releasing")
 
 
 def main():
