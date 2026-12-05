@@ -516,3 +516,7 @@ pub fn install_ring_crypto_provider() -> Result<()> {
         .install_default()
         .map_err(|_| Error::Invalid("a process TLS crypto provider was already selected".into()))
 }
+
+/// Supervised FFmpeg-to-WebRTC media delivery.
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+pub mod pipeline;

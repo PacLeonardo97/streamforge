@@ -155,3 +155,1305 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
     .await
     .expect("local torrent operation deadline");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progressive_engine_opens_payload_larger_than_cache() {
+    use streamforge_rs::torrent::ProgressiveConfig;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const PIECE: usize = 16384;
+        const CACHE: u64 = 65536;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let payload: Vec<u8> = (0..1024 * 1024)
+            .map(|n| ((n * 31 + 7) % 251) as u8)
+            .collect();
+
+        let path = dir.path().join("progressive.bin");
+
+        tokio::fs::write(&path, &payload).await.unwrap();
+
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+
+        let bytes = created.as_bytes().unwrap();
+
+        let seed = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                disable_upload: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let address = seed.listen_addr().unwrap();
+
+        let handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+
+        handle.wait_until_initialized().await.unwrap();
+
+        let engine = Engine::new_progressive(
+            Config {
+                memory_bytes: CACHE,
+                piece_bytes: PIECE as u32,
+                sessions: 1,
+                ..Config::default()
+            },
+            ProgressiveConfig {
+                read_ahead_bytes: PIECE as u64,
+                max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let token = CancellationToken::new();
+
+        let torrent = engine
+            .open_bytes(bytes.to_vec(), vec![address], &token)
+            .await
+            .unwrap();
+
+        assert_eq!(torrent.files()[0].length, payload.len() as u64);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        let Reader::Seekable(mut reader) = torrent.open_reader(0).await.unwrap() else {
+            panic!("expected seekable reader");
+        };
+
+        let mut actual = vec![0u8; 1024];
+
+        reader.read_exact(&mut actual).await.unwrap();
+
+        assert_eq!(&actual, &payload[..1024]);
+
+        assert!(torrent.playable_bytes(0, 0).unwrap() >= 1024);
+
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        let position = 512 * 1024;
+
+        reader
+            .seek(std::io::SeekFrom::Start(position))
+            .await
+            .unwrap();
+
+        reader.read_exact(&mut actual).await.unwrap();
+
+        assert_eq!(
+            &actual,
+            &payload[position as usize..position as usize + 1024]
+        );
+
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        let streaming_started = std::time::Instant::now();
+        let downloaded_before = torrent.downloaded_bytes();
+
+        // Read more distinct pieces than the cache can retain.
+        for piece in 2..12u64 {
+            let position = piece * PIECE as u64;
+
+            reader
+                .seek(std::io::SeekFrom::Start(position))
+                .await
+                .unwrap();
+
+            reader.read_exact(&mut actual).await.unwrap();
+
+            let start = position as usize;
+
+            assert_eq!(actual.as_slice(), &payload[start..start + actual.len()]);
+
+            assert!(engine.reserved_bytes() <= CACHE);
+        }
+
+        // Previously consumed data must have been evicted.
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        // Restore evicted data through a backward seek.
+        reader.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+
+        reader.read_exact(&mut actual).await.unwrap();
+
+        assert_eq!(actual.as_slice(), &payload[..actual.len()]);
+
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        let downloaded_after = torrent.downloaded_bytes();
+        let retained = torrent.retained_bytes();
+
+        assert!(downloaded_after > downloaded_before);
+        assert!(downloaded_after > CACHE);
+        assert!(retained <= CACHE);
+        assert!(downloaded_after > retained);
+
+        println!(
+            "Progressive seek sequence: {:?}",
+            streaming_started.elapsed()
+        );
+
+        println!("Cumulative downloaded bytes: {downloaded_after}");
+        println!("Currently retained bytes: {retained}");
+        println!("Eviction and backward seek verified");
+        println!("Payload bytes: {}", payload.len());
+        println!("Cache limit: {CACHE}");
+        println!("Reserved bytes: {}", engine.reserved_bytes());
+        println!("Downloaded bytes: {}", torrent.downloaded_bytes());
+
+        drop(reader);
+
+        torrent.shutdown().await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        seed.stop().await;
+    })
+    .await
+    .expect("progressive torrent deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progressive_http_bridge_streams_beyond_cache() {
+    use streamforge_rs::torrent::ProgressiveConfig;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const PIECE: usize = 16384;
+        const CACHE: u64 = 65536;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let payload: Vec<u8> = (0..1024 * 1024)
+            .map(|n| ((n * 31 + 7) % 251) as u8)
+            .collect();
+
+        let path = dir.path().join("progressive.bin");
+
+        tokio::fs::write(&path, &payload).await.unwrap();
+
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+
+        let bytes = created.as_bytes().unwrap();
+
+        let seed = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                disable_upload: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let address = seed.listen_addr().unwrap();
+
+        let handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+
+        handle.wait_until_initialized().await.unwrap();
+
+        let engine = Engine::new_progressive(
+            Config {
+                memory_bytes: CACHE,
+                piece_bytes: PIECE as u32,
+                sessions: 1,
+                ..Config::default()
+            },
+            ProgressiveConfig {
+                read_ahead_bytes: PIECE as u64,
+                max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let token = CancellationToken::new();
+
+        let torrent = engine
+            .open_bytes(bytes.to_vec(), vec![address], &token)
+            .await
+            .unwrap();
+
+        assert_eq!(torrent.files()[0].length, payload.len() as u64);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        let torrent = Arc::new(torrent);
+
+        let bridge = Bridge::start(
+            Arc::new(TorrentFile::new(torrent.clone(), 0).unwrap()),
+            HttpConfig {
+                connections: 2,
+                chunk_bytes: 4096,
+                timeout: Duration::from_secs(30),
+                ..HttpConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // HEAD must not download payload.
+        let response = request(bridge.url(), "HEAD", Some("bytes=0-1023")).await;
+
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+        assert!(response.ends_with(b"\r\n\r\n"));
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        // Invalid ranges must not download payload.
+        let response = request(bridge.url(), "GET", Some("bytes=99999999-")).await;
+
+        assert!(response.starts_with(b"HTTP/1.1 416"));
+        assert_eq!(torrent.downloaded_bytes(), 0);
+
+        let started = std::time::Instant::now();
+
+        // Read disjoint and overlapping ranges.
+        // Include backward seeks and piece-boundary crossings.
+        for (start, end) in [
+            (0usize, 1023usize),
+            (PIECE - 512, PIECE + 511),
+            (PIECE * 16, PIECE * 16 + 8191),
+            (PIECE * 32, PIECE * 32 + 1023),
+            (PIECE * 48, PIECE * 48 + 1023),
+            (0, 1023),
+            (payload.len() - 4096, payload.len() - 1),
+        ] {
+            let range = format!("bytes={start}-{end}");
+
+            let response = request(bridge.url(), "GET", Some(&range)).await;
+
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+
+            let headers = String::from_utf8_lossy(&response[..split]);
+
+            assert!(headers.starts_with("HTTP/1.1 206"));
+
+            assert!(headers.to_ascii_lowercase().contains(&format!(
+                "content-range: bytes {start}-{end}/{}",
+                payload.len()
+            )));
+
+            assert_eq!(&response[split + 4..], &payload[start..=end]);
+
+            assert!(engine.reserved_bytes() <= CACHE);
+            assert!(torrent.retained_bytes() <= CACHE);
+
+            println!(
+                "Range {start}-{end}: verified; reserved={}",
+                engine.reserved_bytes()
+            );
+        }
+
+        // A suffix range must also work after eviction.
+        let response = request(bridge.url(), "GET", Some("bytes=-4096")).await;
+
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+
+        assert_eq!(&response[split + 4..], &payload[payload.len() - 4096..]);
+
+        // Transfer a range larger than the entire cache.
+        let response = request(bridge.url(), "GET", Some("bytes=0-262143")).await;
+
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+
+        assert_eq!(&response[split + 4..], &payload[..262144]);
+
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        println!("Range larger than cache: verified");
+
+        // Read the entire file through a single HTTP request.
+        // The torrent payload is 16 times larger than the cache.
+        let response = request(bridge.url(), "GET", None).await;
+
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+
+        assert_eq!(&response[split + 4..], payload.as_slice());
+
+        assert!(engine.reserved_bytes() <= CACHE);
+        assert!(torrent.retained_bytes() <= CACHE);
+        assert!(torrent.downloaded_bytes() >= payload.len() as u64);
+
+        println!("Full progressive HTTP transfer: verified");
+        println!("HTTP sequence elapsed: {:?}", started.elapsed());
+        println!("Payload bytes: {}", payload.len());
+        println!("Cache limit: {CACHE}");
+        println!("Reserved bytes: {}", engine.reserved_bytes());
+        println!("Retained bytes: {}", torrent.retained_bytes());
+        println!("Cumulative bytes: {}", torrent.downloaded_bytes());
+
+        bridge.shutdown().await.unwrap();
+
+        Arc::try_unwrap(torrent).ok().unwrap().shutdown().await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        seed.stop().await;
+
+        assert_eq!(tokio::fs::read(path).await.unwrap(), payload);
+
+        println!("Bridge, session and storage cleanup: verified");
+    })
+    .await
+    .expect("progressive HTTP bridge deadline");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progressive_torrent_decodes_pcm_through_ffmpeg() {
+    use streamforge_rs::torrent::ProgressiveConfig;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const PIECE: usize = 16384;
+        const CACHE: u64 = 65536;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        use streamforge_rs::ffmpeg::{Config as FfmpegConfig, Ffmpeg};
+
+        const RATE: u32 = 48000;
+        const CHANNELS: u8 = 2;
+        const SECONDS: u32 = 10;
+
+        // Deterministic stereo signed 16-bit PCM.
+        let mut expected_pcm = Vec::new();
+
+        for frame in 0..RATE * SECONDS {
+            let sample = (((frame % 997) as i32 - 498) * 50) as i16;
+
+            expected_pcm.extend_from_slice(&sample.to_le_bytes());
+
+            expected_pcm.extend_from_slice(&(-sample).to_le_bytes());
+        }
+
+        // Standard PCM WAV container.
+        let data_size = expected_pcm.len() as u32;
+        let mut payload = Vec::new();
+
+        payload.extend_from_slice(b"RIFF");
+        payload.extend_from_slice(&(36 + data_size).to_le_bytes());
+
+        payload.extend_from_slice(b"WAVEfmt ");
+        payload.extend_from_slice(&16u32.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&u16::from(CHANNELS).to_le_bytes());
+
+        payload.extend_from_slice(&RATE.to_le_bytes());
+
+        payload.extend_from_slice(&(RATE * u32::from(CHANNELS) * 2).to_le_bytes());
+
+        payload.extend_from_slice(&(u16::from(CHANNELS) * 2).to_le_bytes());
+
+        payload.extend_from_slice(&16u16.to_le_bytes());
+        payload.extend_from_slice(b"data");
+        payload.extend_from_slice(&data_size.to_le_bytes());
+        payload.extend_from_slice(&expected_pcm);
+
+        assert!(payload.len() as u64 > CACHE * 16);
+
+        let path = dir.path().join("progressive.wav");
+
+        tokio::fs::write(&path, &payload).await.unwrap();
+
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+
+        let bytes = created.as_bytes().unwrap();
+
+        let seed = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                disable_upload: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let address = seed.listen_addr().unwrap();
+
+        let handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+
+        handle.wait_until_initialized().await.unwrap();
+
+        let engine = Engine::new_progressive(
+            Config {
+                memory_bytes: CACHE,
+                piece_bytes: PIECE as u32,
+                sessions: 1,
+                ..Config::default()
+            },
+            ProgressiveConfig {
+                read_ahead_bytes: PIECE as u64,
+                max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let token = CancellationToken::new();
+
+        let torrent = engine
+            .open_bytes(bytes.to_vec(), vec![address], &token)
+            .await
+            .unwrap();
+
+        assert_eq!(torrent.files()[0].length, payload.len() as u64);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        let torrent = Arc::new(torrent);
+
+        let bridge = Bridge::start(
+            Arc::new(TorrentFile::new(torrent.clone(), 0).unwrap()),
+            HttpConfig {
+                connections: 4,
+                chunk_bytes: 4096,
+                timeout: Duration::from_secs(60),
+                ..HttpConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let api = Ffmpeg::new(FfmpegConfig::default()).unwrap();
+
+        let started = std::time::Instant::now();
+
+        // Probe actual torrent-backed media.
+        let metadata = api.probe_bridge(&bridge, &token).await.unwrap();
+
+        assert!(metadata.tracks.iter().any(|track| track.kind == "audio"));
+
+        assert!(metadata.tracks.iter().all(|track| track.kind != "video"));
+
+        assert!(torrent.downloaded_bytes() > 0);
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        println!("FFprobe metadata: verified");
+        println!("Probe elapsed: {:?}", started.elapsed());
+
+        // Decode a short excerpt through the same bridge.
+        let excerpt = api
+            .pcm_bridge(&bridge, Duration::from_millis(100), CHANNELS, RATE, &token)
+            .await
+            .unwrap();
+
+        assert_eq!(excerpt.len(), 19200);
+        assert_eq!(excerpt, expected_pcm[..19200]);
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        println!("PCM excerpt: verified");
+
+        // Decode the entire media payload, which is much larger
+        // than the configured torrent cache.
+        let decode_started = std::time::Instant::now();
+
+        let decoded = api
+            .pcm_bridge(
+                &bridge,
+                Duration::from_secs(u64::from(SECONDS)),
+                CHANNELS,
+                RATE,
+                &token,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(decoded, expected_pcm);
+
+        assert!(engine.reserved_bytes() <= CACHE);
+        assert!(torrent.retained_bytes() <= CACHE);
+
+        assert!(torrent.downloaded_bytes() >= payload.len() as u64);
+
+        println!("Complete PCM decode: verified");
+        println!("Decode elapsed: {:?}", decode_started.elapsed());
+
+        // Decode again after eviction and previous reader cleanup.
+        let repeated = api
+            .pcm_bridge(&bridge, Duration::from_millis(100), CHANNELS, RATE, &token)
+            .await
+            .unwrap();
+
+        assert_eq!(repeated, expected_pcm[..19200]);
+
+        println!("Repeated decode: verified");
+
+        // A cancelled operation must not produce successful output.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+
+        assert!(
+            api.pcm_bridge(&bridge, Duration::from_secs(1), CHANNELS, RATE, &cancelled,)
+                .await
+                .is_err()
+        );
+
+        println!("Cancelled decode: verified");
+
+        println!("Media bytes: {}", payload.len());
+        println!("Decoded PCM bytes: {}", decoded.len());
+        println!("Cache limit: {CACHE}");
+        println!("Reserved bytes: {}", engine.reserved_bytes());
+        println!("Retained bytes: {}", torrent.retained_bytes());
+        println!("Cumulative bytes: {}", torrent.downloaded_bytes());
+        println!("Total media sequence: {:?}", started.elapsed());
+
+        bridge.shutdown().await.unwrap();
+
+        Arc::try_unwrap(torrent).ok().unwrap().shutdown().await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        seed.stop().await;
+
+        assert_eq!(tokio::fs::read(path).await.unwrap(), payload);
+
+        println!("Process, bridge and torrent cleanup: verified");
+    })
+    .await
+    .expect("progressive FFmpeg deadline");
+}
+
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+#[cfg(feature = "ffmpeg")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progressive_torrent_emits_vp8_and_opus_rtp() {
+    use streamforge_rs::torrent::ProgressiveConfig;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const PIECE: usize = 16384;
+        const CACHE: u64 = 65536;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        use streamforge_rs::ffmpeg::{Config as FfmpegConfig, Ffmpeg, RtpEncode, RtpTarget};
+
+        let path = dir.path().join("progressive.webm");
+
+        // Generate a real audiovisual fixture on the seeder side.
+        let output = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "3",
+                "-c:v",
+                "libvpx",
+                "-deadline",
+                "realtime",
+                "-b:v",
+                "1500000",
+                "-threads",
+                "1",
+                "-c:a",
+                "libopus",
+                "-f",
+                "webm",
+            ])
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let payload = tokio::fs::read(&path).await.unwrap();
+
+        assert!(
+            payload.len() as u64 > CACHE,
+            "fixture must exceed torrent cache"
+        );
+
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+
+        let bytes = created.as_bytes().unwrap();
+
+        let seed = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                disable_upload: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let address = seed.listen_addr().unwrap();
+
+        let handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+
+        handle.wait_until_initialized().await.unwrap();
+
+        let engine = Engine::new_progressive(
+            Config {
+                memory_bytes: CACHE,
+                piece_bytes: PIECE as u32,
+                sessions: 1,
+                ..Config::default()
+            },
+            ProgressiveConfig {
+                read_ahead_bytes: PIECE as u64,
+                max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let token = CancellationToken::new();
+
+        let torrent = engine
+            .open_bytes(bytes.to_vec(), vec![address], &token)
+            .await
+            .unwrap();
+
+        assert_eq!(torrent.files()[0].length, payload.len() as u64);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        let torrent = Arc::new(torrent);
+
+        let bridge = Bridge::start(
+            Arc::new(TorrentFile::new(torrent.clone(), 0).unwrap()),
+            HttpConfig {
+                connections: 4,
+                chunk_bytes: 4096,
+                timeout: Duration::from_secs(60),
+                ..HttpConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let api = Ffmpeg::new(FfmpegConfig::default()).unwrap();
+
+        let (video, _video_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+            .await
+            .unwrap()
+            .into_sockets();
+        let (audio, _audio_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+            .await
+            .unwrap()
+            .into_sockets();
+
+        let options = RtpEncode {
+            video: Some(RtpTarget {
+                address: video.local_addr().unwrap(),
+                payload_type: 96,
+            }),
+            audio: Some(RtpTarget {
+                address: audio.local_addr().unwrap(),
+                payload_type: 111,
+            }),
+            seek: None,
+            duration: None,
+            volume: Some(0.5),
+            threads: 1,
+            video_bitrate: 500000,
+            realtime: false,
+        };
+
+        let started = std::time::Instant::now();
+
+        let (video_count, audio_count) = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut encode = std::pin::pin!(api.rtp_bridge(&bridge, &options, &token));
+
+            let mut v = [0u8; 1500];
+            let mut a = [0u8; 1500];
+
+            let mut video_count = 0usize;
+            let mut audio_count = 0usize;
+
+            let mut done = false;
+
+            while !done || video_count < 3 || audio_count < 3 {
+                tokio::select! {
+                    result = &mut encode, if !done => {
+                        result.unwrap();
+                        done = true;
+                    }
+
+                    result = video.recv(&mut v) => {
+                        let n = result.unwrap();
+
+                        assert!(n > 12);
+                        assert_eq!(v[0] >> 6, 2);
+                        assert_eq!(v[1] & 127, 96);
+
+                        video_count += 1;
+                    }
+
+                    result = audio.recv(&mut a) => {
+                        let n = result.unwrap();
+
+                        assert!(n > 12);
+                        assert_eq!(a[0] >> 6, 2);
+                        assert_eq!(a[1] & 127, 111);
+
+                        audio_count += 1;
+                    }
+                }
+
+                assert!(engine.reserved_bytes() <= CACHE);
+            }
+
+            (video_count, audio_count)
+        })
+        .await
+        .expect("progressive RTP deadline");
+
+        assert!(video_count >= 3);
+        assert!(audio_count >= 3);
+
+        assert!(torrent.downloaded_bytes() > 0);
+        assert!(engine.reserved_bytes() <= CACHE);
+        assert!(torrent.retained_bytes() <= CACHE);
+
+        println!("VP8 RTP packets: {video_count}");
+        println!("Opus RTP packets: {audio_count}");
+        println!("Media bytes: {}", payload.len());
+        println!("Cache limit: {CACHE}");
+        println!("Reserved bytes: {}", engine.reserved_bytes());
+        println!("Retained bytes: {}", torrent.retained_bytes());
+        println!("Cumulative bytes: {}", torrent.downloaded_bytes());
+        println!("RTP sequence elapsed: {:?}", started.elapsed());
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+
+        assert!(api.rtp_bridge(&bridge, &options, &cancelled).await.is_err());
+
+        println!("Cancelled RTP: verified");
+
+        bridge.shutdown().await.unwrap();
+
+        Arc::try_unwrap(torrent).ok().unwrap().shutdown().await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        seed.stop().await;
+
+        assert_eq!(tokio::fs::read(path).await.unwrap(), payload);
+
+        println!("RTP and torrent cleanup: verified");
+    })
+    .await
+    .expect("progressive RTP integration deadline");
+}
+
+#[cfg(feature = "ffmpeg")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progressive_torrent_streams_continuous_pcm() {
+    use streamforge_rs::torrent::ProgressiveConfig;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const PIECE: usize = 16384;
+        const CACHE: u64 = 65536;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        use streamforge_rs::ffmpeg::{Config as FfmpegConfig, Ffmpeg, PcmStreamConfig};
+
+        const RATE: u32 = 48000;
+        const CHANNELS: u8 = 2;
+        const SECONDS: u32 = 10;
+
+        let data_size = RATE * SECONDS * u32::from(CHANNELS) * 2;
+
+        let mut payload = Vec::new();
+
+        payload.extend_from_slice(b"RIFF");
+        payload.extend_from_slice(&(36 + data_size).to_le_bytes());
+        payload.extend_from_slice(b"WAVEfmt ");
+        payload.extend_from_slice(&16u32.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&u16::from(CHANNELS).to_le_bytes());
+        payload.extend_from_slice(&RATE.to_le_bytes());
+        payload.extend_from_slice(&(RATE * u32::from(CHANNELS) * 2).to_le_bytes());
+        payload.extend_from_slice(&(u16::from(CHANNELS) * 2).to_le_bytes());
+        payload.extend_from_slice(&16u16.to_le_bytes());
+        payload.extend_from_slice(b"data");
+        payload.extend_from_slice(&data_size.to_le_bytes());
+
+        for frame in 0..RATE * SECONDS {
+            let sample = (((frame % 997) as i32 - 498) * 50) as i16;
+
+            payload.extend_from_slice(&sample.to_le_bytes());
+            payload.extend_from_slice(&(-sample).to_le_bytes());
+        }
+
+        assert!(payload.len() as u64 > CACHE * 16);
+
+        let path = dir.path().join("progressive.wav");
+
+        tokio::fs::write(&path, &payload).await.unwrap();
+
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+
+        let bytes = created.as_bytes().unwrap();
+
+        let seed = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                disable_upload: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let address = seed.listen_addr().unwrap();
+
+        let handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+
+        handle.wait_until_initialized().await.unwrap();
+
+        let engine = Engine::new_progressive(
+            Config {
+                memory_bytes: CACHE,
+                piece_bytes: PIECE as u32,
+                sessions: 1,
+                ..Config::default()
+            },
+            ProgressiveConfig {
+                read_ahead_bytes: PIECE as u64,
+                max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+
+        let token = CancellationToken::new();
+
+        let torrent = engine
+            .open_bytes(bytes.to_vec(), vec![address], &token)
+            .await
+            .unwrap();
+
+        assert_eq!(torrent.files()[0].length, payload.len() as u64);
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+        assert_eq!(torrent.downloaded_bytes(), 0);
+        assert_eq!(torrent.playable_bytes(0, 0).unwrap(), 0);
+
+        let payload_length = payload.len() as u64;
+
+        drop(payload);
+
+        let torrent = Arc::new(torrent);
+
+        let bridge = Bridge::start(
+            Arc::new(TorrentFile::new(torrent.clone(), 0).unwrap()),
+            HttpConfig {
+                connections: 4,
+                chunk_bytes: 4096,
+                timeout: Duration::from_secs(60),
+                ..HttpConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use tokio::io::AsyncWrite;
+
+        struct VerifyingSink<'a> {
+            engine: &'a Engine,
+            torrent: &'a streamforge_rs::torrent::Torrent,
+            capacity: u64,
+            expected_bytes: u64,
+            delivered: u64,
+            peak_reserved: u64,
+            largest_write: usize,
+            writes: usize,
+            flushed: bool,
+        }
+
+        impl AsyncWrite for VerifyingSink<'_> {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                input: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+
+                let reserved = this.engine.reserved_bytes();
+
+                assert!(reserved <= this.capacity);
+                assert!(this.torrent.retained_bytes() <= this.capacity);
+
+                this.peak_reserved = this.peak_reserved.max(reserved);
+
+                assert!(!input.is_empty());
+                assert!(input.len() <= 3840);
+                assert_eq!(input.len() % 4, 0);
+
+                assert!(this.delivered + input.len() as u64 <= this.expected_bytes);
+
+                let (frames, remainder) = input.as_chunks::<4>();
+
+                assert!(remainder.is_empty());
+
+                for frame in frames {
+                    let index = this.delivered / 4;
+
+                    let sample = (((index % 997) as i32 - 498) * 50) as i16;
+
+                    let left = i16::from_le_bytes([frame[0], frame[1]]);
+
+                    let right = i16::from_le_bytes([frame[2], frame[3]]);
+
+                    assert_eq!(left, sample);
+                    assert_eq!(right, -sample);
+
+                    this.delivered += 4;
+                }
+
+                this.largest_write = this.largest_write.max(input.len());
+
+                this.writes += 1;
+
+                Poll::Ready(Ok(input.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.get_mut().flushed = true;
+
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("PCM streaming must not close the consumer sink");
+            }
+        }
+
+        let api = Ffmpeg::new(FfmpegConfig {
+            stdout_bytes: 1024,
+            timeout: Duration::from_secs(60),
+            processes: 1,
+            ..FfmpegConfig::default()
+        })
+        .unwrap();
+
+        let expected_bytes = u64::from(data_size);
+
+        let mut sink = VerifyingSink {
+            engine: &engine,
+            torrent: &torrent,
+            capacity: CACHE,
+            expected_bytes,
+            delivered: 0,
+            peak_reserved: 0,
+            largest_write: 0,
+            writes: 0,
+            flushed: false,
+        };
+
+        let started = std::time::Instant::now();
+
+        let stats = api
+            .pcm_stream_bridge(
+                &bridge,
+                PcmStreamConfig {
+                    channels: CHANNELS,
+                    sample_rate: RATE,
+                    chunk_bytes: 3840,
+                },
+                &mut sink,
+                &token,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stats.bytes, expected_bytes);
+        assert_eq!(stats.frames, u64::from(RATE * SECONDS));
+        assert_eq!(sink.delivered, expected_bytes);
+
+        assert!(sink.flushed);
+        assert!(sink.writes > 1);
+        assert!(sink.peak_reserved <= CACHE);
+        assert!(sink.largest_write <= 3840);
+
+        assert!(torrent.downloaded_bytes() >= payload_length);
+        assert!(torrent.retained_bytes() <= CACHE);
+        assert!(engine.reserved_bytes() <= CACHE);
+
+        println!("PCM stream verified byte-for-byte");
+        println!("Torrent payload: {}", payload_length);
+        println!("PCM bytes: {}", stats.bytes);
+        println!("PCM frames: {}", stats.frames);
+        println!("Cache capacity: {}", CACHE);
+        println!("Observed peak cache: {}", sink.peak_reserved);
+        println!("Largest PCM write: {}", sink.largest_write);
+        println!("Consumer writes: {}", sink.writes);
+        println!("Downloaded bytes: {}", torrent.downloaded_bytes());
+        println!("Elapsed: {:?}", started.elapsed());
+
+        // End the consumer's borrow before shutting down the torrent.
+        assert_eq!(sink.delivered, expected_bytes);
+
+        bridge.shutdown().await.unwrap();
+
+        Arc::try_unwrap(torrent).ok().unwrap().shutdown().await;
+
+        assert_eq!(engine.reserved_bytes(), 0);
+
+        seed.stop().await;
+
+        // Verify the seed file without retaining its complete payload.
+        let mut original = tokio::fs::File::open(&path).await.unwrap();
+
+        assert_eq!(original.metadata().await.unwrap().len(), payload_length);
+
+        let mut expected_header = Vec::with_capacity(44);
+
+        expected_header.extend_from_slice(b"RIFF");
+        expected_header.extend_from_slice(&(36 + data_size).to_le_bytes());
+        expected_header.extend_from_slice(b"WAVEfmt ");
+        expected_header.extend_from_slice(&16u32.to_le_bytes());
+        expected_header.extend_from_slice(&1u16.to_le_bytes());
+        expected_header.extend_from_slice(&u16::from(CHANNELS).to_le_bytes());
+        expected_header.extend_from_slice(&RATE.to_le_bytes());
+        expected_header.extend_from_slice(&(RATE * u32::from(CHANNELS) * 2).to_le_bytes());
+        expected_header.extend_from_slice(&(u16::from(CHANNELS) * 2).to_le_bytes());
+        expected_header.extend_from_slice(&16u16.to_le_bytes());
+        expected_header.extend_from_slice(b"data");
+        expected_header.extend_from_slice(&data_size.to_le_bytes());
+
+        let mut header = [0u8; 44];
+
+        original.read_exact(&mut header).await.unwrap();
+
+        assert_eq!(header.as_slice(), expected_header.as_slice());
+
+        let mut buffer = [0u8; 4096];
+        let mut verified = 0u64;
+
+        while verified < expected_bytes {
+            let remaining = expected_bytes - verified;
+
+            let count = remaining.min(buffer.len() as u64) as usize;
+
+            original.read_exact(&mut buffer[..count]).await.unwrap();
+
+            let (frames, remainder) = buffer[..count].as_chunks::<4>();
+
+            assert!(remainder.is_empty());
+
+            for frame in frames {
+                let index = verified / 4;
+
+                let sample = (((index % 997) as i32 - 498) * 50) as i16;
+
+                let left = i16::from_le_bytes([frame[0], frame[1]]);
+
+                let right = i16::from_le_bytes([frame[2], frame[3]]);
+
+                assert_eq!(left, sample);
+                assert_eq!(right, -sample);
+
+                verified += 4;
+            }
+        }
+
+        let mut eof = [0u8; 1];
+
+        assert_eq!(original.read(&mut eof).await.unwrap(), 0);
+        assert_eq!(verified, expected_bytes);
+
+        println!("Original WAV header: verified");
+        println!("Original WAV payload: {verified} bytes verified");
+        println!("Original seed file: unchanged");
+        println!("Reserved bytes after shutdown: {}", engine.reserved_bytes());
+
+        println!("Process, bridge and torrent cleanup: verified");
+    })
+    .await
+    .expect("progressive continuous PCM deadline");
+}

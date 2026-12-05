@@ -194,3 +194,20 @@ create a public GitHub Release during implementation without explicit approval.
 - Isolate non-PR concurrency groups by workflow run.
 - Share dependency download caches between package validation and publication.
 - Never restore compiled target artifacts in the privileged publishing job.
+
+## Media Infrastructure Ownership
+
+- Streamforge is the single source of truth for generic media infrastructure.
+- The application must consume public Streamforge APIs instead of duplicating their implementation.
+- Generic media capabilities missing from Streamforge must be implemented in Streamforge rather than permanently duplicated in the application.
+- TeamSpeak-specific signaling and business rules must remain in the application.
+- Direct dependencies on underlying media engines require explicit architectural justification.
+- Legacy implementations must be removed after successful migration.
+- Silent fallbacks to replaced implementations are prohibited.
+- Media infrastructure changes must preserve existing behavior and security guarantees.
+- Architectural boundary checks must pass in CI.
+- Publishing a new Streamforge version requires explicit user authorization.
+
+Migration status and temporary capability gaps are tracked in
+the consumer audit in the Soundbar repository.
+Existing gaps are migration debt, not authorization to add parallel implementations.

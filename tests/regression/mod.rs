@@ -42,3 +42,15 @@ mod regression_20261205_011100_allow_owner_release_approval;
 
 #[path = "20261205_022946_requireExactReleaseCommit.rs"]
 mod regression_20261205_022946_require_exact_release_commit;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_043539_preserveMagnetMetadata.rs"]
+mod regression_20261205_043539_preserve_magnet_metadata;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_044330_boundProgressivePieceCache.rs"]
+mod regression_20261205_044330_bound_progressive_piece_cache;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_044508_readProgressiveTorrentRanges.rs"]
+mod regression_20261205_044508_read_progressive_torrent_ranges;

@@ -1,7 +1,4 @@
 //! Real FFmpeg integration tests. Missing executables fail rather than skip.
-#[path = "../../examples/support/rtp_ports.rs"]
-mod rtp_ports;
-
 #[path = "../fixtures/media.rs"]
 mod media;
 
@@ -242,14 +239,21 @@ async fn process_limits_missing_binary_timeout_and_cancellation() {
     ));
 }
 
+#[cfg(feature = "rtp")]
 #[tokio::test]
 async fn emits_real_vp8_and_opus_rtp() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.webm");
     media::generate_webm_fixture(&path, true, "0.3").await;
     let api = Ffmpeg::new(Config::default()).unwrap();
-    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
-    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
+    let (video, _video_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+        .await
+        .unwrap()
+        .into_sockets();
+    let (audio, _audio_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+        .await
+        .unwrap()
+        .into_sockets();
     let options = RtpEncode {
         video: Some(RtpTarget {
             address: video.local_addr().unwrap(),
@@ -430,4 +434,424 @@ async fn h264_aac_and_stream_copy_use_real_containers() {
     api.convert(&mp4, &remux, &options, &cancel).await.unwrap();
     let copied = api.probe(&remux, &cancel).await.unwrap();
     assert_eq!(metadata.tracks, copied.tracks);
+}
+
+#[tokio::test]
+async fn continuous_pcm_exceeds_capture_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("continuous.wav");
+
+    let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        stdout_bytes: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let mut output = Vec::new();
+
+    let stats = api
+        .pcm_stream(
+            &input,
+            PcmStreamConfig {
+                chunk_bytes: 3840,
+                ..PcmStreamConfig::default()
+            },
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output, expected);
+    assert_eq!(stats.bytes, 192_000);
+    assert_eq!(stats.frames, 48_000);
+
+    println!("Continuous PCM bytes: {}", stats.bytes);
+}
+
+#[tokio::test]
+async fn continuous_pcm_rejects_invalid_configuration() {
+    let api = Ffmpeg::new(Config::default()).unwrap();
+
+    let mut output = Vec::new();
+
+    for options in [
+        PcmStreamConfig {
+            channels: 0,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            sample_rate: 0,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            chunk_bytes: 3,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            chunk_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+    ] {
+        let result = api
+            .pcm_stream(
+                std::path::Path::new("not-opened.wav"),
+                options,
+                &mut output,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    }
+
+    assert!(output.is_empty());
+}
+
+#[tokio::test]
+async fn continuous_pcm_cancellation_releases_process_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cancel.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        processes: 1,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let mut output = Vec::new();
+
+    let result = api
+        .pcm_stream(&input, PcmStreamConfig::default(), &mut output, &cancel)
+        .await;
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(output.is_empty());
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut output,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(stats.frames, 48_000);
+}
+
+#[tokio::test]
+async fn continuous_pcm_backpressure_observes_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("backpressure.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 96_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        processes: 1,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+
+    let (mut writer, mut reader) = tokio::io::duplex(64);
+
+    let consumer = async {
+        use tokio::io::AsyncReadExt;
+
+        let mut first = [0u8; 4];
+
+        reader.read_exact(&mut first).await.unwrap();
+
+        // Keep the reader alive without draining the pipe.
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            api.pcm_stream(&input, PcmStreamConfig::default(), &mut writer, &cancel,),
+            consumer,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut tokio::io::sink(),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(stats.frames, 96_000);
+}
+
+#[tokio::test]
+async fn continuous_pcm_backpressure_observes_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("timeout.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        timeout: Duration::from_millis(300),
+        ..Config::default()
+    })
+    .unwrap();
+
+    let (mut writer, _reader) = tokio::io::duplex(64);
+
+    let result = api
+        .pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut writer,
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(Error::Timeout)));
+}
+
+#[cfg(feature = "torrent")]
+#[tokio::test]
+async fn continuous_pcm_reads_owned_bridge() {
+    use std::sync::Arc;
+    use streamforge_rs::torrent::http::{Bridge, LocalFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bridge-continuous.wav");
+
+    let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let bridge = Bridge::start(
+        Arc::new(LocalFile::open(&input).await.unwrap()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let api = Ffmpeg::new(Config {
+        stdout_bytes: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let mut output = Vec::new();
+
+    let stats = api
+        .pcm_stream_bridge(
+            &bridge,
+            PcmStreamConfig::default(),
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output, expected);
+    assert_eq!(stats.frames, 48_000);
+
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_pcm_progress_outlives_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("long-pcm.wav");
+
+        let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+        let idle_timeout = Duration::from_millis(500);
+
+        let api = Ffmpeg::new(Config {
+            timeout: idle_timeout,
+            processes: 1,
+            stdout_bytes: 1024,
+            ..Config::default()
+        })
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+        let started = std::time::Instant::now();
+
+        let (result, received) = tokio::join!(
+            async {
+                let result = api
+                    .pcm_stream(&input, PcmStreamConfig::default(), &mut writer, &cancel)
+                    .await;
+
+                drop(writer);
+
+                result
+            },
+            async {
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+
+                loop {
+                    let count = reader.read(&mut buffer).await.unwrap();
+
+                    if count == 0 {
+                        break;
+                    }
+
+                    received.extend_from_slice(&buffer[..count]);
+
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+
+                received
+            }
+        );
+
+        let elapsed = started.elapsed();
+
+        let stats = result.unwrap();
+
+        assert_eq!(received, expected);
+        assert_eq!(stats.bytes, received.len() as u64);
+        assert_eq!(stats.frames, stats.bytes / 4);
+
+        assert!(
+            elapsed > idle_timeout * 2,
+            "active stream must exceed the old total deadline"
+        );
+
+        println!("PCM stream duration: {elapsed:?}");
+        println!("PCM idle timeout: {idle_timeout:?}");
+        println!("Delivered bytes: {}", stats.bytes);
+        println!("Delivered frames: {}", stats.frames);
+
+        // Verify that successful streaming released admission.
+        let mut output = Vec::new();
+
+        let second = api
+            .pcm_stream(&input, PcmStreamConfig::default(), &mut output, &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(second, stats);
+        assert_eq!(output, received);
+
+        println!("Process permit reuse: verified");
+    })
+    .await
+    .expect("continuous PCM regression deadline");
+}
+
+#[cfg(feature = "rtp")]
+#[tokio::test]
+async fn realtime_rtp_progress_outlives_timeout() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("realtime-rtp.webm");
+
+        media::generate_webm_fixture(&path, true, "3").await;
+
+        let idle_timeout = Duration::from_secs(1);
+
+        let api = Ffmpeg::new(Config {
+            timeout: idle_timeout,
+            processes: 1,
+            ..Config::default()
+        })
+        .unwrap();
+
+        let (audio, _audio_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+            .await
+            .unwrap()
+            .into_sockets();
+
+        let options = RtpEncode {
+            video: None,
+            audio: Some(RtpTarget {
+                address: audio.local_addr().unwrap(),
+                payload_type: 111,
+            }),
+            seek: None,
+            duration: None,
+            volume: None,
+            threads: 1,
+            video_bitrate: 100000,
+            realtime: true,
+        };
+
+        let cancel = CancellationToken::new();
+
+        let started = std::time::Instant::now();
+
+        let mut encode = std::pin::pin!(api.rtp(&path, &options, &cancel));
+
+        let mut packets = 0_u64;
+        let mut late_packets = 0_u64;
+        let mut buffer = [0_u8; 1500];
+
+        loop {
+            tokio::select! {
+                result = &mut encode => {
+                    result.unwrap();
+                    break;
+                }
+                result = audio.recv(&mut buffer) => {
+                    let count = result.unwrap();
+
+                    assert!(count > 12);
+                    assert_eq!(buffer[1] & 127, 111);
+
+                    packets += 1;
+
+                    if started.elapsed() > idle_timeout {
+                        late_packets += 1;
+                    }
+                }
+            }
+        }
+
+        let elapsed = started.elapsed();
+
+        assert!(elapsed > idle_timeout * 2);
+        assert!(packets > 50);
+        assert!(late_packets > 20);
+
+        println!("RTP duration: {elapsed:?}");
+        println!("RTP idle timeout: {idle_timeout:?}");
+        println!("Received RTP packets: {packets}");
+        println!("Packets after old deadline: {late_packets}");
+
+        // A completed RTP operation must release process admission.
+        let metadata = api.probe(&path, &cancel).await.unwrap();
+
+        assert!(!metadata.tracks.is_empty());
+
+        println!("Process permit reuse: verified");
+    })
+    .await
+    .expect("realtime RTP regression deadline");
 }
