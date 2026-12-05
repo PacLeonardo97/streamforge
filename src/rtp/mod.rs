@@ -1,4 +1,7 @@
 //! Validated RTP packets, segment continuity and cancellation-aware pacing.
+/// Owned loopback RTP and RTCP socket pairs.
+pub mod transport;
+
 use crate::core::{CancellationToken, Error, Result};
 use std::time::Duration;
 

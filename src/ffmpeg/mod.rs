@@ -16,6 +16,55 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
 };
 
+/// Configuration for incremental signed 16-bit little-endian PCM.
+#[derive(Debug, Clone, Copy)]
+pub struct PcmStreamConfig {
+    /// Number of interleaved audio channels, from one to eight.
+    pub channels: u8,
+    /// Output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Maximum PCM bytes held in the streaming buffer.
+    pub chunk_bytes: usize,
+}
+
+impl Default for PcmStreamConfig {
+    fn default() -> Self {
+        Self {
+            channels: 2,
+            sample_rate: 48_000,
+            chunk_bytes: 3840,
+        }
+    }
+}
+
+impl PcmStreamConfig {
+    fn validate(self) -> Result<usize> {
+        let frame_bytes = usize::from(self.channels) * 2;
+
+        if self.channels == 0
+            || self.channels > 8
+            || self.sample_rate == 0
+            || self.sample_rate > 384_000
+            || self.chunk_bytes == 0
+            || self.chunk_bytes > 1024 * 1024
+            || !self.chunk_bytes.is_multiple_of(frame_bytes)
+        {
+            return Err(Error::Invalid("invalid PCM stream configuration".into()));
+        }
+
+        Ok(frame_bytes)
+    }
+}
+
+/// Statistics from a successfully completed PCM stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmStreamStats {
+    /// Number of PCM bytes delivered to the sink.
+    pub bytes: u64,
+    /// Number of complete interleaved sample frames delivered.
+    pub frames: u64,
+}
+
 /// Limits and executable paths. Clones copy configuration; Ffmpeg clones share admission.
 #[derive(Clone)]
 pub struct Config {
@@ -414,6 +463,52 @@ impl Ffmpeg {
         sample_rate: u32,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
+        let input = local_input(input).await?;
+
+        self.pcm_input(
+            (input.into_os_string(), "file,pipe"),
+            duration,
+            channels,
+            sample_rate,
+            cancel,
+        )
+        .await
+    }
+
+    /// Decode a bounded PCM excerpt from a live library-owned HTTP bridge.
+    ///
+    /// No intermediate media file is created. Arbitrary network URLs
+    /// are not accepted. Output, process and cancellation limits are
+    /// identical to the local PCM API.
+    ///
+    /// The caller must retain the bridge until decoding completes.
+    #[cfg(feature = "torrent")]
+    pub async fn pcm_bridge(
+        &self,
+        bridge: &crate::torrent::http::Bridge,
+        duration: Duration,
+        channels: u8,
+        sample_rate: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        self.pcm_input(
+            (bridge.url().into(), "http,tcp"),
+            duration,
+            channels,
+            sample_rate,
+            cancel,
+        )
+        .await
+    }
+
+    async fn pcm_input(
+        &self,
+        (input, protocols): (OsString, &str),
+        duration: Duration,
+        channels: u8,
+        sample_rate: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
         if duration.is_zero()
             || channels == 0
             || channels > 8
@@ -422,18 +517,17 @@ impl Ffmpeg {
         {
             return Err(Error::Invalid("invalid PCM configuration".into()));
         }
-        let input = local_input(input).await?;
         let mut args = words(&[
             "-v",
             "error",
             "-nostdin",
             "-protocol_whitelist",
-            "file,pipe",
+            protocols,
             "-format_whitelist",
             "matroska,webm,mov,mp3,wav,ogg,flac,aac,avi,mpegts",
             "-i",
         ]);
-        args.push(input.into_os_string());
+        args.push(input);
         args.extend(words(&[
             "-t",
             &duration.as_secs_f64().to_string(),
@@ -457,6 +551,136 @@ impl Ffmpeg {
         }
         Ok(output.stdout)
     }
+    /// Decode a local file incrementally into a caller-owned sink.
+    ///
+    /// The sink receives frame-aligned signed 16-bit little-endian PCM.
+    /// Slow sinks apply backpressure without accumulating the full output.
+    /// The configured subprocess deadline remains enforced.
+    ///
+    /// Cancellation or failure may leave a partial stream in the sink.
+    /// The sink is flushed on success but is never closed by this method.
+    pub async fn pcm_stream(
+        &self,
+        input: &Path,
+        options: PcmStreamConfig,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        cancel: &CancellationToken,
+    ) -> Result<PcmStreamStats> {
+        options.validate()?;
+        let input = local_input(input).await?;
+
+        self.pcm_stream_input((input.into_os_string(), "file,pipe"), options, sink, cancel)
+            .await
+    }
+
+    /// Decode a library-owned HTTP bridge incrementally into a sink.
+    ///
+    /// No intermediate media file is created. The caller retains the
+    /// bridge until the operation completes. Arbitrary URLs are rejected
+    /// by construction.
+    #[cfg(feature = "torrent")]
+    pub async fn pcm_stream_bridge(
+        &self,
+        bridge: &crate::torrent::http::Bridge,
+        options: PcmStreamConfig,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        cancel: &CancellationToken,
+    ) -> Result<PcmStreamStats> {
+        self.pcm_stream_input((bridge.url().into(), "http,tcp"), options, sink, cancel)
+            .await
+    }
+
+    async fn pcm_stream_input(
+        &self,
+        (input, protocols): (OsString, &str),
+        options: PcmStreamConfig,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        cancel: &CancellationToken,
+    ) -> Result<PcmStreamStats> {
+        let frame_bytes = options.validate()?;
+
+        let _permit = self.process_permit(cancel).await?;
+
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut args = words(&[
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            protocols,
+            "-format_whitelist",
+            "matroska,webm,mov,mp3,wav,ogg,flac,aac,avi,mpegts",
+            "-i",
+        ]);
+
+        args.push(input);
+
+        args.extend(words(&[
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            &options.channels.to_string(),
+            "-ar",
+            &options.sample_rate.to_string(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]));
+
+        let mut child = Command::new(&self.config.ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdout = child.stdout.take().ok_or(Error::Task)?;
+        let stderr = child.stderr.take().ok_or(Error::Task)?;
+
+        let operation = async {
+            let (stats, _stderr, status) = tokio::try_join!(
+                forward_pcm(stdout, sink, options.chunk_bytes, frame_bytes,),
+                capture(stderr, self.config.stderr_bytes),
+                async { child.wait().await.map_err(Error::Io) },
+            )?;
+
+            if !status.success() {
+                return Err(Error::Provider(format!(
+                    "media subprocess exited with {status}"
+                )));
+            }
+
+            Ok(stats)
+        };
+
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            result = tokio::time::timeout(
+                self.config.timeout,
+                operation,
+            ) => result
+                .map_err(|_| Error::Timeout)
+                .and_then(|result| result),
+        };
+
+        if result.is_err() {
+            let _ = child.kill().await;
+            child.wait().await?;
+        }
+
+        result
+    }
+
     /// List compiled accelerators. This inventory does not claim device usability.
     pub async fn compiled_accelerators(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
         let o = self
@@ -475,6 +699,53 @@ impl Ffmpeg {
             .collect())
     }
 }
+async fn forward_pcm(
+    mut reader: impl AsyncRead + Unpin,
+    sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+    chunk_bytes: usize,
+    frame_bytes: usize,
+) -> Result<PcmStreamStats> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut buffer = vec![0u8; chunk_bytes];
+    let mut pending = 0usize;
+    let mut delivered = 0u64;
+
+    loop {
+        let count = reader.read(&mut buffer[pending..]).await?;
+
+        if count == 0 {
+            if pending != 0 {
+                return Err(Error::Invalid("PCM output is not frame-aligned".into()));
+            }
+
+            sink.flush().await?;
+
+            return Ok(PcmStreamStats {
+                bytes: delivered,
+                frames: delivered / frame_bytes as u64,
+            });
+        }
+
+        pending += count;
+
+        let aligned = pending - pending % frame_bytes;
+
+        if aligned == 0 {
+            continue;
+        }
+
+        sink.write_all(&buffer[..aligned]).await?;
+
+        delivered = delivered
+            .checked_add(aligned as u64)
+            .ok_or(Error::Exhausted("PCM stream length"))?;
+
+        buffer.copy_within(aligned..pending, 0);
+        pending -= aligned;
+    }
+}
+
 fn words(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
@@ -623,13 +894,13 @@ pub struct RtpTarget {
     /// Negotiated dynamic payload type, in 96..=127.
     pub payload_type: u8,
 }
-/// Local-file RTP encoding policy. At least one track must be selected.
+/// RTP encoding policy. At least one track must be selected.
 pub struct RtpEncode {
     /// Optional VP8 video destination.
     pub video: Option<RtpTarget>,
     /// Optional Opus audio destination.
     pub audio: Option<RtpTarget>,
-    /// Optional input seek; supported because this API requires a local regular file.
+    /// Optional input seek for seekable media inputs.
     pub seek: Option<Duration>,
     /// Optional segment duration, positive when supplied.
     pub duration: Option<Duration>,
@@ -649,6 +920,37 @@ impl Ffmpeg {
     pub async fn rtp(
         &self,
         input: &Path,
+        options: &RtpEncode,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.rtp_input(
+            (input.as_os_str().to_owned(), "file,pipe,udp,rtp"),
+            options,
+            cancel,
+        )
+        .await
+    }
+
+    /// Encode VP8 and Opus RTP directly from a library-owned
+    /// HTTP bridge without creating an intermediate media file.
+    ///
+    /// The bridge must remain alive until encoding completes.
+    /// RTP destinations are explicit consumer-controlled sockets.
+    /// Process deadlines and cancellation match the local RTP API.
+    #[cfg(feature = "torrent")]
+    pub async fn rtp_bridge(
+        &self,
+        bridge: &crate::torrent::http::Bridge,
+        options: &RtpEncode,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.rtp_input((bridge.url().into(), "http,tcp,udp,rtp"), options, cancel)
+            .await
+    }
+
+    async fn rtp_input(
+        &self,
+        (input, protocols): (OsString, &str),
         options: &RtpEncode,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -680,14 +982,13 @@ impl Ffmpeg {
             ));
         }
 
-        let input = local_input(input).await?;
         let mut args = words(&[
             "-hide_banner",
             "-v",
             "error",
             "-nostdin",
             "-protocol_whitelist",
-            "file,pipe,udp,rtp",
+            protocols,
             "-format_whitelist",
             "matroska,webm,mov,mp3,wav,ogg,flac,aac,avi,mpegts",
         ]);
@@ -698,7 +999,13 @@ impl Ffmpeg {
             args.extend(words(&["-ss", &seek.as_secs_f64().to_string()]));
         }
         args.push("-i".into());
-        args.push(input.into_os_string());
+        let input = if protocols == "file,pipe,udp,rtp" {
+            local_input(Path::new(&input)).await?.into_os_string()
+        } else {
+            input
+        };
+
+        args.push(input);
         for (target, video) in [
             (options.video.as_ref(), true),
             (options.audio.as_ref(), false),
@@ -810,3 +1117,7 @@ impl Drop for StagedOutput {
         }
     }
 }
+
+/// Owned loopback RTP/RTCP destinations for FFmpeg encoding.
+#[cfg(feature = "rtp")]
+pub mod rtp_output;
