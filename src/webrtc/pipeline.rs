@@ -81,6 +81,205 @@ impl Config {
     }
 }
 
+/// Persistent RTP continuity for sequential encoding segments.
+///
+/// Retain one session per publisher and logical media stream.
+/// A mutable borrow prevents concurrent encoding segments from
+/// modifying the same continuity state.
+///
+/// Recovery preserves RTP numbering, not an exact media position.
+/// Consumers must supply the desired source position when resuming.
+pub struct Session {
+    video: Option<Continuity>,
+    audio: Option<Continuity>,
+    video_timestamp_step: u32,
+    audio_timestamp_step: u32,
+}
+
+impl Session {
+    /// Initialize continuity for the configured media tracks.
+    pub fn new(config: &Config) -> Result<Self> {
+        config.validate()?;
+
+        let video = if config.output.video {
+            Some(Continuity::new(Codec::Vp8, config.video_timestamp_step)?)
+        } else {
+            None
+        };
+
+        let audio = if config.output.audio {
+            Some(Continuity::new(Codec::Opus, config.audio_timestamp_step)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            video,
+            audio,
+            video_timestamp_step: config.video_timestamp_step,
+            audio_timestamp_step: config.audio_timestamp_step,
+        })
+    }
+
+    fn validate(&self, config: &Config) -> Result<()> {
+        config.validate()?;
+
+        if self.video.is_some() != config.output.video
+            || self.audio.is_some() != config.output.audio
+            || (config.output.video && self.video_timestamp_step != config.video_timestamp_step)
+            || (config.output.audio && self.audio_timestamp_step != config.audio_timestamp_step)
+        {
+            return Err(Error::Invalid(
+                "pipeline session configuration changed".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Encode another segment using the existing RTP state.
+    ///
+    /// The consumer can change seek, duration, gain and encoder
+    /// parameters between segments, but not enabled tracks or
+    /// continuity timestamp steps.
+    pub async fn run(
+        &mut self,
+        ffmpeg: &Ffmpeg,
+        publisher: &Publisher,
+        input: Input<'_>,
+        config: &Config,
+        cancel: &CancellationToken,
+    ) -> Result<Stats> {
+        run_segment(self, ffmpeg, publisher, input, config, cancel).await
+    }
+
+    /// Resume at a consumer-supplied absolute media position.
+    ///
+    /// Existing publisher connections and RTP state are retained.
+    /// A fresh cancellation token can be supplied after a previous
+    /// operation was cancelled.
+    ///
+    /// If a duration is configured, it applies to the new segment.
+    /// This method does not estimate a playback checkpoint.
+    pub async fn resume(
+        &mut self,
+        ffmpeg: &Ffmpeg,
+        publisher: &Publisher,
+        input: Input<'_>,
+        config: &Config,
+        position: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Stats> {
+        let mut resumed = config.clone();
+
+        resumed.output.seek = Some(position);
+
+        self.run(ffmpeg, publisher, input, &resumed, cancel).await
+    }
+}
+
+/// Bounded recovery policy for explicitly retryable operations.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryPolicy {
+    /// Maximum total attempts, including the first attempt.
+    pub max_attempts: u8,
+    /// Initial delay before retrying.
+    pub initial_delay: Duration,
+    /// Maximum delay between attempts.
+    pub max_delay: Duration,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(2),
+        }
+    }
+}
+
+impl RecoveryPolicy {
+    fn validate(self) -> Result<()> {
+        if self.max_attempts == 0
+            || self.max_attempts > 10
+            || self.initial_delay.is_zero()
+            || self.initial_delay > self.max_delay
+            || self.max_delay > Duration::from_secs(60)
+        {
+            return Err(Error::Invalid("invalid recovery policy".into()));
+        }
+
+        Ok(())
+    }
+}
+
+/// Retry an explicitly replay-safe operation after a timeout.
+///
+/// Invalid configuration, resource exhaustion, cancellation and
+/// provider failures are not retried automatically.
+///
+/// The operation must observe the supplied cancellation token
+/// and finish its own cleanup before returning. Do not use this
+/// helper to replay a partially delivered media segment unless
+/// the consumer supplies a safe resume checkpoint.
+pub async fn recover<T, F, Fut>(
+    policy: RecoveryPolicy,
+    cancel: &CancellationToken,
+    mut operation: F,
+) -> Result<T>
+where
+    F: FnMut(u8, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    policy.validate()?;
+
+    let mut delay = policy.initial_delay;
+
+    for attempt in 1..=policy.max_attempts {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let attempt_cancel = cancel.child_token();
+
+        let future = operation(attempt, attempt_cancel.clone());
+
+        tokio::pin!(future);
+
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                attempt_cancel.cancel();
+
+                // Await cooperative cleanup rather than dropping
+                // a running subprocess or provider operation.
+                let _ = future.await;
+
+                return Err(Error::Cancelled);
+            }
+            result = &mut future => result,
+        };
+
+        match result {
+            Err(Error::Timeout) if attempt < policy.max_attempts => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(Error::Cancelled);
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+
+                delay = delay.saturating_mul(2).min(policy.max_delay);
+            }
+            result => return result,
+        }
+    }
+
+    unreachable!("validated recovery attempts")
+}
+
 /// Run one encoding segment and forward its RTP packets.
 ///
 /// The publisher and source remain owned by the consumer.
@@ -94,13 +293,37 @@ pub async fn run(
     config: &Config,
     cancel: &CancellationToken,
 ) -> Result<Stats> {
-    config.validate()?;
+    let mut session = Session::new(config)?;
+
+    session.run(ffmpeg, publisher, input, config, cancel).await
+}
+
+async fn run_segment(
+    session: &mut Session,
+    ffmpeg: &Ffmpeg,
+    publisher: &Publisher,
+    input: Input<'_>,
+    config: &Config,
+    cancel: &CancellationToken,
+) -> Result<Stats> {
+    session.validate(config)?;
 
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
 
     let output = RtpOutput::bind(config.output.clone()).await?;
+
+    // Each replacement encoder has its own RTP timestamp origin.
+    // Preserve output identity while rebasing the incoming segment.
+    if let Some(video) = session.video.as_mut() {
+        video.segment();
+    }
+
+    if let Some(audio) = session.audio.as_mut() {
+        audio.segment();
+    }
+
     let encode_cancel = cancel.child_token();
     let forward_cancel = CancellationToken::new();
 
@@ -108,8 +331,7 @@ pub async fn run(
         output.video().map(|pair| pair.rtp()),
         publisher,
         Track::Video,
-        Codec::Vp8,
-        config.video_timestamp_step,
+        session.video.as_mut(),
         96,
         &forward_cancel,
     );
@@ -118,8 +340,7 @@ pub async fn run(
         output.audio().map(|pair| pair.rtp()),
         publisher,
         Track::Audio,
-        Codec::Opus,
-        config.audio_timestamp_step,
+        session.audio.as_mut(),
         111,
         &forward_cancel,
     );
@@ -222,8 +443,7 @@ async fn forward(
     socket: Option<&UdpSocket>,
     publisher: &Publisher,
     track: Track,
-    codec: Codec,
-    timestamp_step: u32,
+    continuity: Option<&mut Continuity>,
     payload_type: u8,
     cancel: &CancellationToken,
 ) -> Result<u64> {
@@ -232,7 +452,7 @@ async fn forward(
         return Ok(0);
     };
 
-    let mut continuity = Continuity::new(codec, timestamp_step)?;
+    let continuity = continuity.ok_or(Error::Task)?;
     let mut bytes = [0_u8; 1501];
     let mut packets = 0_u64;
 
@@ -408,5 +628,251 @@ mod tests {
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(encoder.is_cancelled());
         assert!(forwarder.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn policy() -> RecoveryPolicy {
+        RecoveryPolicy {
+            max_attempts: 3,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_timeout_and_recovers() {
+        let cancel = CancellationToken::new();
+
+        let result = recover(policy(), &cancel, |attempt, _| async move {
+            if attempt < 3 {
+                Err(Error::Timeout)
+            } else {
+                Ok(attempt)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result, 3);
+    }
+
+    #[tokio::test]
+    async fn stops_after_maximum_attempts() {
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let result = recover(policy(), &cancel, |_, _| {
+            let attempts = attempts.clone();
+
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+
+                Err::<(), _>(Error::Timeout)
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(Error::Timeout)));
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_operations_are_not_retried() {
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let result = recover(policy(), &cancel, |_, _| {
+            let attempts = attempts.clone();
+
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+
+                Err::<(), _>(Error::Invalid("invalid input".into()))
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(Error::Invalid(_))));
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_backoff_prevents_retry() {
+        let cancel = CancellationToken::new();
+
+        let policy = RecoveryPolicy {
+            initial_delay: Duration::from_secs(5),
+            max_delay: Duration::from_secs(5),
+            ..policy()
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            let (result, ()) = tokio::join!(
+                recover(policy, &cancel, |attempt, _| async move {
+                    assert_eq!(attempt, 1);
+
+                    Err::<(), _>(Error::Timeout)
+                },),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+
+                    cancel.cancel();
+                }
+            );
+
+            result
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_for_attempt_cleanup() {
+        let cancel = CancellationToken::new();
+        let cleaned = Arc::new(AtomicUsize::new(0));
+
+        let (result, ()) = tokio::join!(
+            recover(policy(), &cancel, |_, attempt_cancel| {
+                let cleaned = cleaned.clone();
+
+                async move {
+                    attempt_cancel.cancelled().await;
+
+                    cleaned.store(1, Ordering::SeqCst);
+
+                    Err::<(), _>(Error::Cancelled)
+                }
+            },),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+
+                cancel.cancel();
+            }
+        );
+
+        assert!(matches!(result, Err(Error::Cancelled)));
+
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rejects_unbounded_recovery_configuration() {
+        let policy = RecoveryPolicy {
+            max_attempts: 255,
+            ..policy()
+        };
+
+        assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn session_rejects_track_configuration_changes() {
+        let config = Config::default();
+
+        let session = Session::new(&config).unwrap();
+
+        let mut changed = config.clone();
+
+        changed.output.video = false;
+
+        assert!(matches!(session.validate(&changed), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn session_rejects_timestamp_step_changes() {
+        let config = Config::default();
+
+        let session = Session::new(&config).unwrap();
+
+        let mut changed = config.clone();
+
+        changed.audio_timestamp_step = 480;
+
+        assert!(matches!(session.validate(&changed), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn session_accepts_seek_and_encoding_changes() {
+        let config = Config::default();
+
+        let session = Session::new(&config).unwrap();
+
+        let mut changed = config.clone();
+
+        changed.output.seek = Some(Duration::from_secs(30));
+        changed.output.duration = Some(Duration::from_secs(10));
+        changed.output.volume = Some(0.5);
+        changed.output.video_bitrate = 800_000;
+
+        session.validate(&changed).unwrap();
+    }
+
+    fn opus_packet(sequence: u16, timestamp: u32) -> [u8; 15] {
+        let mut packet = [0x80, 111, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xf8, 0xff, 0xfe];
+
+        packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+
+        packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+
+        packet
+    }
+
+    fn sequence(packet: &[u8]) -> u16 {
+        u16::from_be_bytes(packet[2..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn session_retains_sequence_state_across_segments() {
+        let config = Config::default();
+
+        let mut session = Session::new(&config).unwrap();
+
+        let mut first = opus_packet(100, 48_000);
+        let mut second = opus_packet(101, 48_960);
+
+        {
+            let continuity = session.audio.as_mut().unwrap();
+
+            continuity.rewrite(&mut first).unwrap();
+            continuity.rewrite(&mut second).unwrap();
+        }
+
+        // A new encoder can begin with an unrelated sequence
+        // number and timestamp.
+        let mut resumed = opus_packet(5, 1_000);
+
+        {
+            let continuity = session.audio.as_mut().unwrap();
+
+            continuity.segment();
+            continuity.rewrite(&mut resumed).unwrap();
+        }
+
+        assert_eq!(sequence(&second), sequence(&first).wrapping_add(1));
+
+        assert_eq!(sequence(&resumed), sequence(&second).wrapping_add(1));
+
+        let second_timestamp = u32::from_be_bytes(second[4..8].try_into().unwrap());
+
+        let resumed_timestamp = u32::from_be_bytes(resumed[4..8].try_into().unwrap());
+
+        assert_eq!(
+            resumed_timestamp,
+            second_timestamp.wrapping_add(config.audio_timestamp_step)
+        );
+
+        assert_eq!(&resumed[8..12], &second[8..12]);
     }
 }

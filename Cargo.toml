@@ -121,12 +121,12 @@ required-features = ["http"]
 [[test]]
 name = "ffmpeg_media"
 path = "tests/integration/ffmpeg_media.rs"
-required-features = ["ffmpeg", "rtp"]
+required-features = ["ffmpeg"]
 
 [[test]]
 name = "torrent_local_seed"
 path = "tests/integration/torrent_local_seed.rs"
-required-features = ["torrent", "rtp"]
+required-features = ["torrent"]
 
 [[test]]
 name = "webrtc_local_peer"
