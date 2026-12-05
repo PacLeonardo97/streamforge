@@ -664,10 +664,22 @@ impl Ffmpeg {
             .into_iter()
             .flatten()
         {
-            if !(96..=127).contains(&target.payload_type) || target.address.port() == 0 {
+            if !(96..=127).contains(&target.payload_type)
+                || target.address.port() == 0
+                || target.address.port() == u16::MAX
+            {
                 return Err(Error::Invalid("invalid RTP target".into()));
             }
         }
+        if let (Some(video), Some(audio)) = (&options.video, &options.audio)
+            && video.address.ip() == audio.address.ip()
+            && video.address.port().abs_diff(audio.address.port()) <= 1
+        {
+            return Err(Error::Invalid(
+                "overlapping RTP and RTCP destinations".into(),
+            ));
+        }
+
         let input = local_input(input).await?;
         let mut args = words(&[
             "-hide_banner",

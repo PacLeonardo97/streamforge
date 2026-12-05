@@ -1,6 +1,9 @@
 //! Generated legal media -> local seed -> RAM reader -> HTTP -> FFprobe/FFmpeg -> RTP -> local WebRTC.
 //! HTTP materializes to an owned local file before FFmpeg; progressive HTTP decoding
 //! is deliberately not claimed by this implementation.
+#[path = "../../examples/support/rtp_ports.rs"]
+mod rtp_ports;
+
 use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, Session, SessionOptions,
     create_torrent, spawn_utils::BlockingSpawner,
@@ -243,8 +246,8 @@ async fn generated_media_reaches_local_receiver_and_shuts_down() {
             .await
             .expect("E2E WebRTC peer must reach Connected state");
 
-        let video = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let audio = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
+        let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
         let policy = RtpEncode {
             video: Some(RtpTarget {
                 address: video.local_addr().unwrap(),

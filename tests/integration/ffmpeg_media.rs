@@ -1,4 +1,7 @@
 //! Real FFmpeg integration tests. Missing executables fail rather than skip.
+#[path = "../../examples/support/rtp_ports.rs"]
+mod rtp_ports;
+
 #[path = "../fixtures/media.rs"]
 mod media;
 
@@ -245,8 +248,8 @@ async fn emits_real_vp8_and_opus_rtp() {
     let path = dir.path().join("fixture.webm");
     media::generate_webm_fixture(&path, true, "0.3").await;
     let api = Ffmpeg::new(Config::default()).unwrap();
-    let video = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let audio = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
+    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
     let options = RtpEncode {
         video: Some(RtpTarget {
             address: video.local_addr().unwrap(),

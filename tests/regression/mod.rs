@@ -29,3 +29,7 @@ mod regression_20261204_230405_preserve_torrent_hash_admission;
 #[cfg(feature = "ffmpeg")]
 #[path = "20261204_000213_rejectExistingConversionOutput.rs"]
 mod regression_20261204_000213_reject_existing_conversion_output;
+
+#[cfg(feature = "ffmpeg")]
+#[path = "20261205_001410_rejectRtpPortCollision.rs"]
+mod regression_20261205_001410_reject_rtp_port_collision;
