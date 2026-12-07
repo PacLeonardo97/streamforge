@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add explicit bounded DHT bootstrap-contact checkpoints with memory/file stores,
+  version/corruption validation and atomic owned-file publication; preserve public
+  discovery consent and document remaining transport/privacy boundaries.
+- Expose bounded attributed RTCP feedback and an explicitly connected shared-video
+  adaptation policy with controlled keyframe/bitrate encoder replacement; add the
+  `local-adaptive-webrtc` signaling example.
+- Add component-scoped FFmpeg, torrent, RTP and WebRTC resource snapshots that
+  distinguish logical admission and local ownership from OS resource liveness or
+  remote delivery, including unconfirmed reaping after abandoned operations.
+
 - Add configuration-specific hardware evidence, bounded runtime probes/cache and
   controlled encoder selection while preserving atomic conversion output ownership.
 - Add persistent-session delivery checkpoints and serialized WebRTC playback controls

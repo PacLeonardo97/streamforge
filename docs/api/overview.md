@@ -28,15 +28,15 @@ shared deadline. Operation errors remain typed and propagate directly.
 `Engine::open_bytes`/`open_magnet` create owned `Torrent` sessions. File indices
 come from `files()`. Each `open_reader` has an independent position. `playable_bytes`
 reports a contiguous verified interval at a file-relative position, while
-`downloaded_bytes` reports total verified progress. RAM storage admits the entire
-torrent before allocating it and never writes payload files. Keep all bridge/readers
+`downloaded_bytes` reports cumulative verified downloads (including re-downloads in progressive mode).
+`Engine::new_progressive` admits bounded active pieces and can refetch evicted data;
+the original whole-payload RAM mode remains available. Neither mode writes payload files. Keep all bridge/readers
 alive only as long as required; they retain storage. Call shutdown after dropping
 those owners. No guarantee is made for total upstream metadata/peer allocation RSS.
 
 `http::Bridge` binds only IPv4 loopback and uses a UUID capability path. GET, HEAD,
 single explicit/open/suffix ranges and 416 responses are implemented. Excess
-connections are closed. Each request has a header limit, copy buffer and entire
-request deadline. Shutdown closes listener and request sockets and joins workers.
+connections are closed. Each request has a header limit, copy buffer, header acquisition deadline and body I/O inactivity deadline. Shutdown closes listener and request sockets and joins workers.
 
 `Ffmpeg` clones share a semaphore. Probe and transform futures must be awaited to
 observe failures and guarantee direct-child reaping; dropping an in-flight future
@@ -64,8 +64,21 @@ half a wrap and observes cancellation.
 `Publisher` requires explicit application TLS selection. SDP gathering and writes
 are deadline-bounded. Full per-viewer queues disconnect that viewer. Call `remove`
 or `shutdown` to close peers and join writer/RTCP tasks. Transporting SDP/ICE,
-authentication and authorization belong to the application. RTCP draining does
-not currently provide NACK retransmission or PLI-driven keyframe requests.
+authentication and authorization belong to the application. `subscribe_feedback` returns a bounded broadcast receiver with explicit lag reports.
+Its events distinguish PLI, FIR, NACK requests, Receiver Reports and receiver REMB
+estimates. The native interceptor chain handles bounded NACK retransmission;
+observing a request does not prove a lost packet was recovered.
+
+`adaptation::Policy::observe` accepts attributed feedback, an observation time,
+current encoder bitrate and the actual active viewer IDs. It bounds/ages viewer
+state, uses the worst recent conditions, and requires recent healthy reports from
+all active viewers before increasing bitrate. Actions are proposals with cooldowns,
+not proof of an applied change. Applications explicitly connect the policy through
+`playback::Controller::apply_feedback`, choosing a `ResumePoint`. PLI/FIR keyframe
+and bitrate actions use controlled encoder replacement with existing RTP continuity.
+No automatic adaptation, RTT computation or local bandwidth estimator is enabled.
+See [ADR 0010](../decisions/0010-webrtc-feedback-and-resource-observations.md) and
+[`local-adaptive-webrtc`](../../examples/local-adaptive-webrtc.rs).
 
 ## Conversion destination ownership
 
@@ -128,3 +141,47 @@ configuration controls channels, bitrate, coded frame duration, threads, seek,
 gain and native-rate reading. Coded duration and presentation duration differ;
 a remote raw-Opus transport does not carry Ogg trim metadata automatically.
 `opus_stream_reader` accepts a bounded sequential provider pipe and explicitly rejects seek. The Soundbar production migration remains pending.
+
+
+## Optional DHT routing-contact persistence
+
+Construct `torrent::dht::Contacts` from `Arc<dyn dht_store::Store>` and explicit
+`dht::Config`, then attach it through `Engine::with_dht_contacts`. The engine must
+already permit public discovery. At least one configured or restored numeric
+bootstrap contact is required; there is no implicit DNS fallback in this mode.
+`NodePolicy` admits conservative public unicast or an explicit finite pinned set.
+This admission policy does not filter all subsequent backend network traffic.
+
+`dht_store::MemoryStore` and `FileStore` enforce contact/encoded-byte limits and
+cooperative deadlines. The file store preserves unrelated, symlinked, corrupt and
+unknown-version files; bounded worker admission survives caller abandonment.
+Use trusted stable owned paths and await cancellation for cleanup. Complete commits
+can win cancellation races. Hard-link support is required for first publication;
+independent stores use atomic last-writer-wins updates, without cross-process merge
+or a filesystem power-loss guarantee.
+
+Call `Torrent::checkpoint_dht` explicitly, or `shutdown_preserving_dht` with an
+independent cancellation token. Ordinary `shutdown` does not save. These checkpoints
+retain contacts only, not node identity, buckets, announcements or payload peers.
+Backend stop retains librqbit's existing grace-period guarantee. See
+[ADR 0009](../decisions/0009-dht-bootstrap-contact-persistence.md).
+
+## Component resource snapshots
+
+| API | Observed scope |
+| --- | --- |
+| `Budget::used` / `limit` | Logical reservations, released with owned permits |
+| `Ffmpeg::resources` | Shared admission, owned child handles, started/reaped/unconfirmed counts and completed cancellation/timeout/failure outcomes |
+| `Engine::resources` | Session admission, logical payload reservations, live public reader wrappers and cumulative successful read bytes |
+| `SocketPair::resources` / `ResourceObserver::snapshot` | Scoped socket binds, owned releases and transfers to raw consumer sockets |
+| `Publisher::resources` | Listed/observed-connected viewers, admission permits, outbound queue occupancy/admissions/rejections, worker handles and classified feedback |
+
+Snapshots are observational; independent scalar updates need not form one atomic
+transaction. Torrent readers may retain storage after a torrent owner drops, and
+repeated reads count again. FFmpeg permits include preparation and cleanup; an
+abandoned child handle records unconfirmed reaping rather than asserting OS exit.
+Transferred sockets may remain open in consumer code. Queue admission does not
+prove a network write or remote rendering, and listed workers exclude removal
+already in progress. No metrics server or global per-viewer history is installed.
+CPU, RSS, total descriptors, physical disk and remote rendering require separate
+measurement. See [ADR 0010](../decisions/0010-webrtc-feedback-and-resource-observations.md).

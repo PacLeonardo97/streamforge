@@ -154,3 +154,28 @@ required-features = ["webrtc", "ffmpeg", "rtp"]
 name = "ogg_opus"
 path = "tests/integration/ogg_opus.rs"
 required-features = ["ffmpeg"]
+
+[[test]]
+name = "dht_contacts"
+path = "tests/integration/dht_contacts.rs"
+required-features = ["torrent"]
+
+[[example]]
+name = "local-adaptive-webrtc"
+path = "examples/local-adaptive-webrtc.rs"
+required-features = ["ffmpeg", "rtp", "webrtc"]
+
+[[test]]
+name = "ffmpeg_resources"
+path = "tests/integration/ffmpeg_resources.rs"
+required-features = ["ffmpeg"]
+
+[[test]]
+name = "torrent_resources"
+path = "tests/integration/torrent_resources.rs"
+required-features = ["torrent"]
+
+[[test]]
+name = "rtp_resources"
+path = "tests/integration/rtp_resources.rs"
+required-features = ["rtp"]

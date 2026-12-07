@@ -167,3 +167,62 @@ remain; testing existing public adapters is not full replacement of legacy paths
 The excluded override and the development lock resolution are not ready for a
 published integration commit. No remote PR, CI workflow, deployment or production
 service was modified.
+
+## Modified file inventory for this local block
+
+StreamForge:
+
+- `CHANGELOG.md`
+- `Cargo.toml`
+- `README.md`
+- `THIRD_PARTY_NOTICES.md`
+- `docs/api/overview.md`
+- `docs/architecture/consumer-compatibility.md`
+- `docs/architecture/distribution-blockers.md`
+- `docs/architecture/stage8-12-execution.md`
+- `docs/decisions/0007-progressive-torrent-transport.md`
+- `docs/decisions/0008-hardware-execution-evidence.md`
+- `src/ffmpeg/hardware.rs`
+- `src/ffmpeg/mod.rs`
+- `src/ffmpeg/ogg_opus.rs`
+- `src/ffmpeg/opus_stream.rs`
+- `src/webrtc/mod.rs`
+- `src/webrtc/pipeline.rs`
+- `src/webrtc/playback.rs`
+- `tests/e2e/playback.rs`
+- `tests/integration/ffmpeg_media.rs`
+- `tests/integration/ogg_opus.rs`
+- `tests/regression/20261205_145414_joinRangeBridgeCleanup.rs`
+- `tests/regression/mod.rs`
+
+Soundbar:
+
+- `apps/server-rust/Cargo.lock`
+- `apps/server-rust/docs/BENCHMARKS.md`
+- `apps/server-rust/docs/FEATURE_PARITY.md`
+- `apps/server-rust/docs/MIGRATION_STATUS.md`
+- `apps/server-rust/docs/STREAMFORGE_STAGE8_LOCAL.md`
+- `apps/server-rust/docs/TEST_PARITY.md`
+
+Local-only Soundbar configuration: `.cargo/config.toml` and its exclusion in
+`.git/info/exclude`. Neither is a publication input. No application production
+source file was modified; the tracked lock difference only selects local sources.
+Staged changes appeared during validation; their index state was preserved. This
+agent did not stage, commit, push, tag or publish changes.
+
+## DHT contacts, receiver feedback and scoped resources
+
+The next local block adds bounded optional DHT contact persistence through the
+existing backend, attributed RTCP observation and explicit playback adaptation,
+and scalar resource observations across FFmpeg, torrent, RTP and WebRTC. See
+ADRs 0009/0010 and `docs/validation-stage8-feedback-resources.md` for actual
+contracts and executed commands. The final functional rerun passed 262 distinct
+Rust tests and 25 Python policy tests; all 32 feature subsets passed. One separate
+repeat exposed the previously observed immediate UDP rebind test intermittency;
+its assertion remains and no resolution is claimed.
+
+No dependency graph changed. The archive was built but verification again failed
+against official librqbit with seven missing progressive API contracts. No patch
+was removed, fork published or public release created. Consumer torrent migration
+remains constrained by ADR 0006 destination enforcement, not by absence of contact
+persistence alone. Queue/handle snapshots are not RSS, disk or remote rendering.

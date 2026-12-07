@@ -3,8 +3,13 @@
 //! Progressive mode downloads pieces requested by active reader windows.
 //! No media files are written to disk. Logical allocation accounting is not RSS.
 pub mod cache;
+/// Explicit bootstrap-contact checkpoint configuration.
+pub mod dht;
+/// Bounded in-memory/file stores for optional public DHT contacts.
+pub mod dht_store;
 pub mod http;
 pub mod progressive;
+mod read_metrics;
 mod storage;
 use crate::core::{Budget, CancellationToken, Error, Reader, Result};
 use librqbit::{
@@ -208,12 +213,41 @@ impl Default for ProgressiveConfig {
     }
 }
 
-/// A bounded session factory; clones of a budget are shared across active torrents.
+/// Instantaneous logical ownership observations shared by one engine.
+/// Fields are loaded independently and are not a transactionally consistent view.
+/// No field represents process RSS, disk use, peers or backend task counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineResources {
+    /// Configured concurrent session admission permits.
+    pub session_limit: usize,
+    /// Held permits, including metadata startup, returned torrents and explicit
+    /// shutdown until it returns. Dropping a torrent releases its permit; this
+    /// does not establish that every backend task has exited.
+    pub admitted_sessions: usize,
+    /// Shared configured logical storage reservation limit.
+    pub logical_payload_limit_bytes: u64,
+    /// Shared reserved storage bytes including accounted allocation overhead,
+    /// not just verified/retained payload pieces.
+    /// Readers may retain storage after the torrent owner is dropped.
+    pub logical_payload_reserved_bytes: u64,
+    /// Live reader wrappers successfully returned by public `open_reader` calls,
+    /// including readers opened by the Range bridge. Backend internal readers
+    /// and pending reader creation are excluded.
+    pub active_readers: usize,
+    /// Cumulative bytes successfully read through those wrappers, including
+    /// repeated reads after seek. Saturates at `u64::MAX`; never resets on drop.
+    /// This measures delivery to callers, not network download or remote playback.
+    pub delivered_bytes: u64,
+}
+
+/// A bounded session factory with shared logical storage and reader counters.
 pub struct Engine {
     config: Config,
+    reader_counters: Arc<read_metrics::Counters>,
     budget: Budget,
     slots: Arc<Semaphore>,
     progressive: Option<ProgressiveConfig>,
+    dht_contacts: Option<Arc<dht::Contacts>>,
 }
 /// Selected-file description established from real torrent metadata.
 #[derive(Clone, Debug)]
@@ -231,12 +265,14 @@ pub struct File {
 /// Drop requests cancellation; call shutdown to await cleanup.
 pub struct Torrent {
     session: Arc<Session>,
+    reader_counters: Arc<read_metrics::Counters>,
     handle: Arc<ManagedTorrent>,
     cancel: CancellationToken,
     files: Vec<File>,
     state: Arc<Mutex<Option<Arc<storage::Data>>>>,
     progressive_state: Arc<Mutex<Option<Arc<storage_adapter::Data>>>>,
     progressive: Option<ProgressiveConfig>,
+    dht_contacts: Option<Arc<dht::Contacts>>,
     _slot: OwnedSemaphorePermit,
     timeout: Duration,
 }
@@ -257,11 +293,25 @@ impl Engine {
             return Err(Error::Invalid("torrent limits must be positive".into()));
         }
         Ok(Self {
+            reader_counters: Arc::new(read_metrics::Counters::default()),
             budget: Budget::new("torrent RAM", config.memory_bytes),
             slots: Arc::new(Semaphore::new(config.sessions)),
             config,
             progressive: None,
+            dht_contacts: None,
         })
+    }
+    /// Attach optional bootstrap-contact persistence. Public discovery must already
+    /// be explicitly enabled. Private metadata is rejected before session startup.
+    /// This is not restoration of routing buckets or a transport egress policy.
+    pub fn with_dht_contacts(mut self, contacts: Arc<dht::Contacts>) -> Result<Self> {
+        if !self.config.public_discovery {
+            return Err(Error::Invalid(
+                "DHT contact persistence requires explicit public discovery".into(),
+            ));
+        }
+        self.dht_contacts = Some(contacts);
+        Ok(self)
     }
     /// Create an engine that downloads only requested torrent pieces.
     ///
@@ -289,6 +339,22 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Read bounded logical resource counters without starting any work.
+    pub fn resources(&self) -> EngineResources {
+        use std::sync::atomic::Ordering;
+        EngineResources {
+            session_limit: self.config.sessions,
+            admitted_sessions: self
+                .config
+                .sessions
+                .saturating_sub(self.slots.available_permits()),
+            logical_payload_limit_bytes: self.budget.limit(),
+            logical_payload_reserved_bytes: self.budget.used(),
+            active_readers: self.reader_counters.readers.load(Ordering::Relaxed),
+            delivered_bytes: self.reader_counters.delivered.load(Ordering::Relaxed),
+        }
+    }
+
     /// Logical reserved storage bytes, including payload reservations.
     /// This value does not represent total process RSS.
     pub fn reserved_bytes(&self) -> u64 {
@@ -304,6 +370,15 @@ impl Engine {
     ) -> Result<Torrent> {
         if bytes.len() > self.config.metadata_bytes {
             return Err(Error::Exhausted("torrent metadata"));
+        }
+        if self.config.public_discovery {
+            let metadata = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)
+                .map_err(|_| Error::Invalid("invalid torrent metadata".into()))?;
+            if metadata.info.data.private {
+                return Err(Error::Invalid(
+                    "private torrent cannot use public discovery".into(),
+                ));
+            }
         }
         self.open(AddTorrent::from_bytes(bytes), peers, cancel)
             .await
@@ -359,13 +434,17 @@ impl Engine {
             .boxed()
         };
 
+        let bootstrap = match &self.dht_contacts {
+            Some(contacts) => Some(contacts.bootstrap(&cancel).await?),
+            None => None,
+        };
         let session = crate::core::bounded(&cancel, self.config.timeout, async {
             upstream(
                 Session::new_with_opts(
                     std::env::temp_dir(),
                     SessionOptions {
                         dht: self.config.public_discovery.then_some(DhtSessionConfig {
-                            bootstrap_addrs: None,
+                            bootstrap_addrs: bootstrap,
                             port: None,
                             persistence: None,
                         }),
@@ -411,6 +490,11 @@ impl Engine {
                 if meta.torrent_bytes.len() > self.config.metadata_bytes {
                     return Err(Error::Exhausted("torrent metadata"));
                 }
+                if self.config.public_discovery && meta.info.info().private {
+                    return Err(Error::Invalid(
+                        "private torrent cannot use public discovery".into(),
+                    ));
+                }
                 meta.file_infos
                     .iter()
                     .enumerate()
@@ -433,12 +517,14 @@ impl Engine {
         match result {
             Ok((handle, files)) => Ok(Torrent {
                 session,
+                reader_counters: self.reader_counters.clone(),
                 handle,
                 cancel,
                 files,
                 state,
                 progressive_state,
                 progressive: self.progressive,
+                dht_contacts: self.dht_contacts.clone(),
                 _slot: slot,
                 timeout: self.config.timeout,
             }),
@@ -473,7 +559,10 @@ impl Torrent {
             }
         })
         .await?;
-        Ok(Reader::Seekable(Box::new(stream)))
+        Ok(Reader::Seekable(Box::new(read_metrics::Metered::new(
+            stream,
+            self.reader_counters.clone(),
+        )?)))
     }
     /// Contiguous verified bytes from a file-relative playback position, distinct
     /// from total downloaded bytes. Unknown/initializing state returns zero.
@@ -522,6 +611,27 @@ impl Torrent {
     /// It excludes incomplete pieces and does not represent process RSS.
     pub fn retained_bytes(&self) -> u64 {
         self.handle.stats().progress_bytes
+    }
+    /// Explicitly checkpoint bootstrap contacts. No infohash, torrent peers or
+    /// credentials enter this snapshot. Store/policy/cancellation errors propagate.
+    pub async fn checkpoint_dht(&self, cancel: &CancellationToken) -> Result<dht::Checkpoint> {
+        self.dht_contacts
+            .as_ref()
+            .ok_or(Error::Unsupported(
+                "DHT contact persistence is not configured",
+            ))?
+            .checkpoint(&self.session, cancel)
+            .await
+    }
+    /// Request backend stop before saving a final contact checkpoint. Storage
+    /// errors propagate; the caller owns this cancellation token separately from
+    /// the cancelled torrent. Ordinary shutdown does not save. librqbit 9.1's stop
+    /// awaits a grace period, not every internal task; this API adds no stronger
+    /// task-join guarantee. Readers/bridges retain their own storage ownership.
+    pub async fn shutdown_preserving_dht(self, cancel: &CancellationToken) -> Result<()> {
+        self.cancel.cancel();
+        self.session.stop().await;
+        self.checkpoint_dht(cancel).await.map(|_| ())
     }
     /// Stop the owned session and release memory once all readers/bridges drop.
     pub async fn shutdown(self) {

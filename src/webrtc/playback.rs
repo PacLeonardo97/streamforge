@@ -6,7 +6,14 @@
 //! last accepted timestamp explicitly permits replay of that access unit.
 use super::{Publisher, pipeline};
 use crate::{CancellationToken, Error, Result, ffmpeg::Ffmpeg};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -112,6 +119,8 @@ enum Command {
     Seek(Duration),
     Volume(f32, ResumePoint),
     Stop,
+    Keyframe(ResumePoint),
+    Bitrate(u32, ResumePoint),
 }
 struct Envelope {
     command: Command,
@@ -121,6 +130,10 @@ struct Envelope {
 /// call shutdown to join subprocess cleanup. The shared publisher stays owned by
 /// its creator and can be explicitly shut down after all controllers stop.
 pub struct Controller {
+    transport: crate::rtp::transport::ResourceObserver,
+    publisher: Arc<Publisher>,
+    bitrate: Arc<AtomicU32>,
+    video_enabled: bool,
     commands: mpsc::Sender<Envelope>,
     state: watch::Receiver<Snapshot>,
     progress: pipeline::Progress,
@@ -128,6 +141,12 @@ pub struct Controller {
     worker: Option<JoinHandle<Result<()>>>,
 }
 impl Controller {
+    /// Observe this controller's owned RTP/RTCP handles through joined shutdown.
+    /// Native WebRTC sockets are outside this observation scope.
+    pub fn transport_resources(&self) -> crate::rtp::transport::ResourceObserver {
+        self.transport.clone()
+    }
+
     /// Probe a seekable input and initialize one persistent RTP session. No encoder
     /// starts until play. Errors/cancellation propagate from real FFprobe.
     pub async fn open(
@@ -142,6 +161,7 @@ impl Controller {
         }
         let session = pipeline::Session::new(&config.pipeline)?;
         let progress = session.progress();
+        let transport = session.transport_resources();
         let metadata = match &source {
             Source::Local(path) => ffmpeg.probe(path, cancel).await?,
             #[cfg(feature = "torrent")]
@@ -159,10 +179,13 @@ impl Controller {
         let (tx, rx) = mpsc::channel(config.commands);
         let (state_tx, state_rx) = watch::channel(snapshot);
         let cancel = cancel.child_token();
+        let bitrate = Arc::new(AtomicU32::new(config.pipeline.output.video_bitrate));
+        let video_enabled = config.pipeline.output.video;
         let worker = tokio::spawn(
             Worker {
                 ffmpeg,
-                publisher,
+                publisher: publisher.clone(),
+                bitrate: bitrate.clone(),
                 source,
                 config,
                 session,
@@ -173,6 +196,10 @@ impl Controller {
             .run(),
         );
         Ok(Self {
+            transport,
+            publisher,
+            bitrate,
+            video_enabled,
             commands: tx,
             state: state_rx,
             progress,
@@ -225,6 +252,70 @@ impl Controller {
     pub async fn volume(&self, volume: f32, point: ResumePoint) -> Result<()> {
         self.command(Command::Volume(volume, point)).await
     }
+    /// Requested encoder target; this is not measured transport throughput.
+    pub fn requested_bitrate(&self) -> u32 {
+        self.bitrate.load(Ordering::Acquire)
+    }
+    /// Replace a running video encoder so its next stream starts with a keyframe.
+    /// The explicit resume choice retains its documented replay/position limits.
+    /// Acknowledgment means joined replacement admission, not remote rendering.
+    pub async fn request_keyframe(&self, point: ResumePoint) -> Result<()> {
+        if !self.video_enabled {
+            return Err(Error::Unsupported("keyframe request requires video"));
+        }
+        self.command(Command::Keyframe(point)).await
+    }
+    /// Set a positive video bitrate target. Running playback uses a joined encoder
+    /// replacement; paused/idle playback only changes the next segment's target.
+    pub async fn video_bitrate(&self, bits_per_second: u32, point: ResumePoint) -> Result<()> {
+        if !self.video_enabled {
+            return Err(Error::Unsupported("bitrate control requires video"));
+        }
+        self.command(Command::Bitrate(bits_per_second, point)).await
+    }
+    /// Apply an explicitly enabled bounded feedback policy to this publisher's
+    /// active viewers. The caller serializes Policy ownership and chooses the
+    /// replay semantics. Returned actions are admitted targets/restarts, not proof
+    /// that a keyframe was received or the target throughput was attained.
+    pub async fn apply_feedback(
+        &self,
+        policy: &mut super::adaptation::Policy,
+        event: &super::feedback::FeedbackEvent,
+        point: ResumePoint,
+    ) -> Result<Option<super::adaptation::Action>> {
+        if !self.video_enabled
+            || !matches!(self.snapshot().state, State::Buffering | State::Playing)
+            || self.progress.snapshot().checkpoint().is_none()
+        {
+            return Ok(None);
+        }
+        let active = crate::core::bounded(&self.cancel, self.publisher.config.timeout, async {
+            Ok(self
+                .publisher
+                .peers
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, peer)| !peer.cancel.is_cancelled())
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+        let action = policy.observe(
+            event,
+            std::time::Instant::now(),
+            self.requested_bitrate(),
+            &active,
+        )?;
+        match action {
+            Some(super::adaptation::Action::Keyframe) => self.request_keyframe(point).await?,
+            Some(super::adaptation::Action::Bitrate(target)) => {
+                self.video_bitrate(target, point).await?
+            }
+            None => {}
+        }
+        Ok(action)
+    }
     /// Join encoder/forwarding and return to idle at zero.
     pub async fn stop(&self) -> Result<()> {
         self.command(Command::Stop).await
@@ -245,6 +336,7 @@ impl Drop for Controller {
     }
 }
 struct Worker {
+    bitrate: Arc<AtomicU32>,
     ffmpeg: Ffmpeg,
     publisher: Arc<Publisher>,
     source: Source,
@@ -309,6 +401,22 @@ impl Worker {
                     snapshot.volume = volume;
                     snapshot.requested = position;
                 });
+            }
+            Command::Keyframe(point) => {
+                let position = self.position(point)?;
+                self.events
+                    .send_modify(|snapshot| snapshot.requested = position);
+            }
+            Command::Bitrate(target, point) => {
+                let position = if running {
+                    self.position(point)?
+                } else {
+                    self.events.borrow().requested
+                };
+                self.config.pipeline.output.video_bitrate = target;
+                self.bitrate.store(target, Ordering::Release);
+                self.events
+                    .send_modify(|snapshot| snapshot.requested = position);
             }
             Command::Stop => {
                 start = false;
@@ -472,6 +580,19 @@ fn validate_command(
         Command::Volume(volume, point) => {
             if !volume.is_finite() || !(0.0..=16.0).contains(&volume) {
                 return Err(Error::Invalid("invalid playback volume".into()));
+            }
+            if running {
+                position(point, snapshot, progress)?;
+            }
+            running
+        }
+        Command::Keyframe(point) if running => {
+            position(point, snapshot, progress)?;
+            true
+        }
+        Command::Bitrate(target, point) => {
+            if target == 0 {
+                return Err(Error::Invalid("video bitrate must be positive".into()));
             }
             if running {
                 position(point, snapshot, progress)?;

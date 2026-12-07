@@ -1,7 +1,10 @@
 //! Owned RTP output destinations for FFmpeg media encoding.
 
 use super::{Ffmpeg, RtpEncode, RtpTarget};
-use crate::{CancellationToken, Error, Result, rtp::transport::SocketPair};
+use crate::{
+    CancellationToken, Error, Result,
+    rtp::transport::{ResourceObserver, SocketPair},
+};
 use std::{path::Path, time::Duration};
 
 /// Encoding parameters independent of transport allocation.
@@ -47,11 +50,19 @@ pub struct RtpOutput {
     video: Option<SocketPair>,
     audio: Option<SocketPair>,
     options: RtpEncode,
+    resources: ResourceObserver,
 }
 
 impl RtpOutput {
     /// Reserve independent loopback destinations for enabled tracks.
     pub async fn bind(config: Config) -> Result<Self> {
+        Self::bind_observed(config, ResourceObserver::new()).await
+    }
+
+    /// Reserve enabled tracks in a shared socket ownership observation scope.
+    /// Reports actual successful binds and releases, not process-wide socket use.
+    /// Returns configuration, allocation or I/O errors without retaining sockets.
+    pub async fn bind_observed(config: Config, resources: ResourceObserver) -> Result<Self> {
         if !config.video && !config.audio {
             return Err(Error::Invalid(
                 "at least one RTP output track is required".into(),
@@ -59,13 +70,13 @@ impl RtpOutput {
         }
 
         let video = if config.video {
-            Some(SocketPair::bind().await?)
+            Some(SocketPair::bind_observed(resources.clone()).await?)
         } else {
             None
         };
 
         let audio = if config.audio {
-            Some(SocketPair::bind().await?)
+            Some(SocketPair::bind_observed(resources.clone()).await?)
         } else {
             None
         };
@@ -105,7 +116,13 @@ impl RtpOutput {
             video,
             audio,
             options,
+            resources,
         })
+    }
+
+    /// Clone the shared ownership observation scope for both media tracks.
+    pub fn resources(&self) -> ResourceObserver {
+        self.resources.clone()
     }
 
     /// Borrow the reserved video transport, if enabled.

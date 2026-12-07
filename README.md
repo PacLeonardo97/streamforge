@@ -30,10 +30,10 @@ Default features are empty. `core` and root contract reexports are always availa
 | Feature / module | Responsibility |
 | --- | --- |
 | `http` | Sequential HTTP(S) sources with destination allowlists and DNS pinning |
-| `torrent` | librqbit metadata/readers, bounded progressive piece storage, and `torrent::http` Range bridge |
+| `torrent` | librqbit metadata/readers, bounded progressive storage, Range bridge and optional bounded DHT contact checkpoints |
 | `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, continuous PCM/Opus, validated hardware selection and RTP output |
 | `rtp` | Packet validation, segment/VP8 continuity and pacing |
-| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle, reusable media pipeline and serialized playback |
+| `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle, reusable media pipeline and serialized playback, receiver feedback and explicit adaptation |
 | `full` | All five optional modules |
 
 ```rust,ignore
@@ -70,6 +70,7 @@ cargo run --features torrent --example torrent-to-http -- generated.torrent 127.
 | `local-to-rtp` | ffmpeg |
 | `local-to-webrtc` | ffmpeg, rtp, webrtc |
 | `webrtc-broadcast` | ffmpeg, rtp, webrtc |
+| `local-adaptive-webrtc` | ffmpeg, rtp, webrtc |
 
 Examples print usage without required arguments. Torrent examples use generated
 legal torrents and explicit local seeds. WebRTC examples exchange bounded SDP JSON
@@ -107,8 +108,40 @@ after timeouts and observes cooperative cancellation.
 
 Encoder progress is not a guarantee of remote packet delivery. RTP continuity
 does not guarantee gapless decoded audiovisual playback. A unified playback
-controller, DHT persistence, hardware fallback validation and feedback-driven
-WebRTC adaptation remain incomplete.
+controller now serializes playback changes and encoder replacement. Hardware
+selection uses bounded execution probes; validation remains specific to the actual
+host and configuration. These mechanisms do not establish seamless playback.
+
+### DHT checkpoints, receiver feedback and resource observations
+
+Optional `torrent::dht::Contacts` attaches bounded routing/bootstrap-contact
+persistence to explicitly public discovery. `MemoryStore` and `FileStore` retain
+numeric contacts only; explicit checkpoint/shutdown APIs propagate storage errors.
+This rebuilds discovery rather than restoring DHT identity, buckets or peer state.
+Private-discovery and transport-policy limitations remain documented in
+[ADR 0009](docs/decisions/0009-dht-bootstrap-contact-persistence.md).
+
+`Publisher::subscribe_feedback` exposes bounded, viewer/track-attributed RTCP
+observations. Applications explicitly apply `adaptation::Policy` decisions through
+`playback::Controller::apply_feedback`; adaptation is disabled unless the consumer
+connects that loop. PLI/FIR can request controlled keyframe replacement, while
+receiver loss reports and REMB can propose bounded bitrate changes. NACK handling
+uses the native backend's bounded retransmission machinery. REMB is a receiver
+estimate; no local bandwidth or RTT estimator is claimed.
+
+```sh
+cargo run --features ffmpeg,rtp,webrtc --example local-adaptive-webrtc -- input.webm 1
+```
+
+This example exchanges SDP JSON through stdin/stdout and explicitly accepts the
+last locally accepted checkpoint, which may replay an access unit.
+
+`Ffmpeg::resources`, `torrent::Engine::resources`, `Publisher::resources` and
+`rtp::transport::ResourceObserver` expose component-scoped counters. These separate
+admission, child-handle/reaping evidence, reader delivery, queue activity and socket
+ownership/transfer. They do not measure total OS processes, descriptors, CPU, RSS,
+physical disk or remote rendering. See
+[ADR 0010](docs/decisions/0010-webrtc-feedback-and-resource-observations.md).
 
 ### Distribution status
 

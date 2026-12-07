@@ -2,7 +2,121 @@
 
 use crate::core::{Error, Result};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::net::UdpSocket;
+
+/// Ownership counters for one explicitly shared observation scope.
+///
+/// These count StreamForge-owned socket handles, not process file descriptors,
+/// kernel socket liveness or all application sockets. Concurrent snapshots may
+/// observe transitions between individual counter updates. Totals saturate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceSnapshot {
+    /// Socket handles currently retained by observed StreamForge transports.
+    pub owned_socket_handles: u64,
+    /// Successful binds, including candidate sockets discarded during allocation.
+    pub bound: u64,
+    /// Owned handles dropped without transfer to the consumer.
+    pub released: u64,
+    /// Handles transferred to consumers, which may still own bound sockets.
+    pub transferred: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    owned: AtomicU64,
+    bound: AtomicU64,
+    released: AtomicU64,
+    transferred: AtomicU64,
+}
+
+/// Cloneable bounded observation scope without global registries or tasks.
+#[derive(Clone, Debug, Default)]
+pub struct ResourceObserver(Arc<Counters>);
+
+impl ResourceObserver {
+    /// Create an independent, initially empty ownership scope.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read scalar ownership counters. This is not a kernel resource census.
+    pub fn snapshot(&self) -> ResourceSnapshot {
+        ResourceSnapshot {
+            owned_socket_handles: self.0.owned.load(Ordering::Relaxed),
+            bound: self.0.bound.load(Ordering::Relaxed),
+            released: self.0.released.load(Ordering::Relaxed),
+            transferred: self.0.transferred.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn increment(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(1))
+    });
+}
+
+struct HandleGuard {
+    observer: ResourceObserver,
+    transferred: bool,
+}
+impl HandleGuard {
+    fn new(observer: ResourceObserver) -> Self {
+        increment(&observer.0.bound);
+        increment(&observer.0.owned);
+        Self {
+            observer,
+            transferred: false,
+        }
+    }
+}
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        let counters = &self.observer.0;
+        let _ = counters
+            .owned
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_sub(1))
+            });
+        increment(if self.transferred {
+            &counters.transferred
+        } else {
+            &counters.released
+        });
+    }
+}
+
+#[derive(Debug)]
+struct OwnedSocket {
+    socket: UdpSocket,
+    guard: HandleGuard,
+}
+impl std::fmt::Debug for HandleGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandleGuard")
+            .field("transferred", &self.transferred)
+            .finish_non_exhaustive()
+    }
+}
+impl OwnedSocket {
+    async fn bind(address: SocketAddrV4, observer: ResourceObserver) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(address).await?;
+        Ok(Self {
+            socket,
+            guard: HandleGuard::new(observer),
+        })
+    }
+    fn into_socket(self) -> UdpSocket {
+        let Self { socket, mut guard } = self;
+        guard.transferred = true;
+        drop(guard);
+        socket
+    }
+}
 
 /// An exclusively owned loopback RTP/RTCP socket pair.
 ///
@@ -10,8 +124,8 @@ use tokio::net::UdpSocket;
 /// Dropping the pair releases both ports.
 #[derive(Debug)]
 pub struct SocketPair {
-    rtp: UdpSocket,
-    rtcp: UdpSocket,
+    rtp: OwnedSocket,
+    rtcp: OwnedSocket,
 }
 
 impl SocketPair {
@@ -20,12 +134,22 @@ impl SocketPair {
     /// Returns an I/O error or resource exhaustion when a pair cannot
     /// be allocated within the bounded number of attempts.
     pub async fn bind() -> Result<Self> {
+        Self::bind_observed(ResourceObserver::new()).await
+    }
+
+    /// Bind a pair and account for actual socket ownership in the given scope.
+    /// Failed binds do not count; successfully bound rejected candidates do.
+    /// Dropping a pending bind future releases any handles it already owns.
+    /// Returns the same allocation and I/O errors as [`Self::bind`].
+    pub async fn bind_observed(observer: ResourceObserver) -> Result<Self> {
         const ATTEMPTS: usize = 128;
 
         for _ in 0..ATTEMPTS {
-            let rtp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+            let rtp =
+                OwnedSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), observer.clone())
+                    .await?;
 
-            let port = rtp.local_addr()?.port();
+            let port = rtp.socket.local_addr()?.port();
 
             if port % 2 != 0 {
                 continue;
@@ -35,14 +159,18 @@ impl SocketPair {
                 continue;
             };
 
-            let rtcp =
-                match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, rtcp_port)).await {
-                    Ok(socket) => socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+            let rtcp = match OwnedSocket::bind(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, rtcp_port),
+                observer.clone(),
+            )
+            .await
+            {
+                Ok(socket) => socket,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
 
             return Ok(Self { rtp, rtcp });
         }
@@ -50,29 +178,36 @@ impl SocketPair {
         Err(Error::Exhausted("RTP socket pairs"))
     }
 
+    /// Clone the scope used by both owned sockets and allocation candidates.
+    pub fn resources(&self) -> ResourceObserver {
+        self.rtp.guard.observer.clone()
+    }
+
     /// Return the bound RTP destination.
     pub fn rtp_addr(&self) -> Result<SocketAddr> {
-        Ok(self.rtp.local_addr()?)
+        Ok(self.rtp.socket.local_addr()?)
     }
 
     /// Return the bound RTCP destination.
     pub fn rtcp_addr(&self) -> Result<SocketAddr> {
-        Ok(self.rtcp.local_addr()?)
+        Ok(self.rtcp.socket.local_addr()?)
     }
 
     /// Borrow the owned RTP socket.
     pub fn rtp(&self) -> &UdpSocket {
-        &self.rtp
+        &self.rtp.socket
     }
 
     /// Borrow the owned RTCP socket.
     pub fn rtcp(&self) -> &UdpSocket {
-        &self.rtcp
+        &self.rtcp.socket
     }
 
     /// Transfer ownership of both sockets to the consumer.
+    /// The observation scope records transfers, not socket closures. Subsequent
+    /// native socket lifetime is controlled by the consumer and is not observed.
     pub fn into_sockets(self) -> (UdpSocket, UdpSocket) {
-        (self.rtp, self.rtcp)
+        (self.rtp.into_socket(), self.rtcp.into_socket())
     }
 }
 
@@ -80,6 +215,17 @@ impl SocketPair {
 mod tests {
     use super::*;
     use std::{collections::HashSet, time::Duration};
+
+    #[tokio::test]
+    async fn unsuccessful_bind_does_not_count_a_handle() {
+        let resources = ResourceObserver::new();
+        let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(address) = occupied.local_addr().unwrap() else {
+            panic!("expected IPv4 loopback");
+        };
+        assert!(OwnedSocket::bind(address, resources.clone()).await.is_err());
+        assert_eq!(resources.snapshot(), ResourceSnapshot::default());
+    }
 
     #[tokio::test]
     async fn reserves_adjacent_loopback_ports() {

@@ -58,3 +58,7 @@ mod regression_20261205_044508_read_progressive_torrent_ranges;
 #[cfg(feature = "torrent")]
 #[path = "20261205_145414_joinRangeBridgeCleanup.rs"]
 mod regression_20261205_145414_join_range_bridge_cleanup;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_151314_rejectPrivatePublicDiscovery.rs"]
+mod regression_20261205_151314_reject_private_public_discovery;

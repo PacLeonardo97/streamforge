@@ -166,6 +166,7 @@ impl TimestampProgress {
 /// Recovery preserves RTP numbering, not an exact media position.
 /// Consumers must supply the desired source position when resuming.
 pub struct Session {
+    transport: crate::rtp::transport::ResourceObserver,
     video: Option<Continuity>,
     audio: Option<Continuity>,
     video_timestamp_step: u32,
@@ -192,6 +193,7 @@ impl Session {
 
         let (progress, _) = tokio::sync::watch::channel(ProgressSnapshot::default());
         Ok(Self {
+            transport: crate::rtp::transport::ResourceObserver::new(),
             progress,
             video,
             audio,
@@ -205,6 +207,12 @@ impl Session {
         Progress {
             receiver: self.progress.subscribe(),
         }
+    }
+
+    /// Observe owned RTP/RTCP socket handles across encoder replacements.
+    /// This scope excludes the native WebRTC transport and caller-transferred handles.
+    pub fn transport_resources(&self) -> crate::rtp::transport::ResourceObserver {
+        self.transport.clone()
     }
 
     fn validate(&self, config: &Config) -> Result<()> {
@@ -398,7 +406,7 @@ async fn run_segment(
         return Err(Error::Cancelled);
     }
 
-    let output = RtpOutput::bind(config.output.clone()).await?;
+    let output = RtpOutput::bind_observed(config.output.clone(), session.transport.clone()).await?;
     let generation = session
         .progress
         .borrow()

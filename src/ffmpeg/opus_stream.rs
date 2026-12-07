@@ -225,7 +225,8 @@ impl Ffmpeg {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map(|child| self.track_child(child))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
@@ -293,7 +294,7 @@ impl Ffmpeg {
             let (stats, ()) = tokio::try_join!(forwarding, feeding)?;
             Ok(stats)
         };
-        supervise_stream(
+        let result = supervise_stream(
             &mut child,
             stderr,
             operation,
@@ -301,6 +302,8 @@ impl Ffmpeg {
             self.config.stderr_bytes,
             cancel,
         )
-        .await
+        .await;
+        child.finish(&result, false);
+        result
     }
 }

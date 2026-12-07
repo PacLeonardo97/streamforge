@@ -7,7 +7,10 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -103,6 +106,85 @@ impl Default for Config {
 pub struct Ffmpeg {
     config: Config,
     permits: Arc<Semaphore>,
+    resources: Arc<Resources>,
+}
+/// Component-local observations, shared by clones. Fields are independently
+/// sampled and do not constitute an atomic transaction or OS process/RSS census.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceSnapshot {
+    /// Configured admission ceiling.
+    pub configured_process_limit: usize,
+    /// Permits held by operations, including preparation and cleanup.
+    pub admitted_operation_permits: usize,
+    /// Child handles currently owned by polled library operations.
+    pub owned_child_handles: u64,
+    /// Successfully spawned direct children.
+    pub started: u64,
+    /// Direct children observed reaped after awaiting their operation.
+    pub reaped: u64,
+    /// Handles dropped without confirming reaping, including abandoned futures.
+    /// Kill-on-drop requests termination but does not prove OS exit.
+    pub reaping_unconfirmed: u64,
+    /// Spawned operations completed through cancellation handling.
+    pub cancelled: u64,
+    /// Spawned operations completed through timeout handling.
+    pub timed_out: u64,
+    /// Other completed spawned-operation failures, including nonzero exit status.
+    pub failed: u64,
+}
+#[derive(Default)]
+struct Resources {
+    owned: AtomicU64,
+    started: AtomicU64,
+    reaped: AtomicU64,
+    unconfirmed: AtomicU64,
+    cancelled: AtomicU64,
+    timed_out: AtomicU64,
+    failed: AtomicU64,
+}
+fn increment(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(1))
+    });
+}
+struct OwnedChild {
+    child: tokio::process::Child,
+    resources: Arc<Resources>,
+    confirmed: bool,
+}
+impl std::ops::Deref for OwnedChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for OwnedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+impl OwnedChild {
+    fn finish<T>(&mut self, result: &Result<T>, unsuccessful_exit: bool) {
+        if self.child.id().is_none() {
+            self.confirmed = true;
+            increment(&self.resources.reaped);
+        }
+        match result {
+            Err(Error::Cancelled) => increment(&self.resources.cancelled),
+            Err(Error::Timeout) => increment(&self.resources.timed_out),
+            Err(_) => increment(&self.resources.failed),
+            Ok(_) if unsuccessful_exit => increment(&self.resources.failed),
+            Ok(_) => {}
+        }
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.resources.owned.fetch_sub(1, Ordering::Relaxed);
+        if !self.confirmed {
+            increment(&self.resources.unconfirmed);
+        }
+    }
 }
 struct ProcessOutput {
     stdout: Vec<u8>,
@@ -255,6 +337,7 @@ impl Ffmpeg {
         }
         Ok(Self {
             permits: Arc::new(Semaphore::new(config.processes)),
+            resources: Arc::new(Resources::default()),
             config,
         })
     }
@@ -266,6 +349,35 @@ impl Ffmpeg {
     ) -> Result<Output> {
         let _permit = self.process_permit(cancel).await?;
         self.run_admitted(program, args, cancel).await
+    }
+    /// Observe logical admission and child-handle lifecycle. An unconfirmed
+    /// dropped child may already have exited; these counters do not assert that
+    /// a process remains alive. No global registry or unbounded labels are kept.
+    pub fn resources(&self) -> ResourceSnapshot {
+        let r = &self.resources;
+        ResourceSnapshot {
+            configured_process_limit: self.config.processes,
+            admitted_operation_permits: self
+                .config
+                .processes
+                .saturating_sub(self.permits.available_permits()),
+            owned_child_handles: r.owned.load(Ordering::Relaxed),
+            started: r.started.load(Ordering::Relaxed),
+            reaped: r.reaped.load(Ordering::Relaxed),
+            reaping_unconfirmed: r.unconfirmed.load(Ordering::Relaxed),
+            cancelled: r.cancelled.load(Ordering::Relaxed),
+            timed_out: r.timed_out.load(Ordering::Relaxed),
+            failed: r.failed.load(Ordering::Relaxed),
+        }
+    }
+    fn track_child(&self, child: tokio::process::Child) -> OwnedChild {
+        increment(&self.resources.started);
+        increment(&self.resources.owned);
+        OwnedChild {
+            child,
+            resources: Arc::clone(&self.resources),
+            confirmed: false,
+        }
     }
     async fn process_permit<'a>(
         &'a self,
@@ -309,7 +421,8 @@ impl Ffmpeg {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map(|child| self.track_child(child))?;
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
         let operation = async {
@@ -325,7 +438,10 @@ impl Ffmpeg {
             })
         };
         let result = tokio::select! {biased;()=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(self.config.timeout,operation)=>r.map_err(|_|Error::Timeout).and_then(|r|r)};
-        reap_failed_child(&mut child, &result).await?;
+        let cleanup = reap_failed_child(&mut child, &result).await;
+        let result = cleanup.and(result);
+        let unsuccessful = result.as_ref().is_ok_and(|output| !output.status.success());
+        child.finish(&result, unsuccessful);
         result
     }
     /// Probe all streams and container metadata. Rejects missing binaries, invalid
@@ -796,12 +912,13 @@ impl Ffmpeg {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map(|child| self.track_child(child))?;
 
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
 
-        supervise_stream(
+        let result = supervise_stream(
             &mut child,
             stderr,
             forward_pcm(
@@ -815,7 +932,9 @@ impl Ffmpeg {
             self.config.stderr_bytes,
             cancel,
         )
-        .await
+        .await;
+        child.finish(&result, false);
+        result
     }
 
     /// List compiled accelerators. This inventory does not claim device usability.
@@ -1118,12 +1237,13 @@ impl Ffmpeg {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map(|child| self.track_child(child))?;
 
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
 
-        supervise_stream(
+        let result = supervise_stream(
             &mut child,
             stderr,
             monitor_rtp_progress(stdout, self.config.timeout),
@@ -1131,7 +1251,9 @@ impl Ffmpeg {
             self.config.stderr_bytes,
             cancel,
         )
-        .await
+        .await;
+        child.finish(&result, false);
+        result
     }
 
     async fn rtp_input(
@@ -1473,3 +1595,38 @@ pub mod ogg_opus;
 
 /// Controlled live Opus encoding and bounded compressed-packet delivery.
 pub mod opus_stream;
+
+#[cfg(all(test, unix))]
+mod resource_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn simulated_executable_timeout_and_nonzero_exit_are_reaped() {
+        let api = Ffmpeg::new(Config {
+            timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            api.run(
+                OsStr::new("/bin/sleep"),
+                &words(&["30"]),
+                &CancellationToken::new()
+            )
+            .await,
+            Err(Error::Timeout)
+        ));
+        assert!(
+            api.run(OsStr::new("/usr/bin/false"), &[], &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        let stats = api.resources();
+        assert_eq!(stats.started, 2);
+        assert_eq!(stats.reaped, 2);
+        assert_eq!(stats.timed_out, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.reaping_unconfirmed, 0);
+        assert_eq!(stats.owned_child_handles, 0);
+    }
+}
