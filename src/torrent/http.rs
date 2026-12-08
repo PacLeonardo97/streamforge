@@ -154,6 +154,7 @@ impl Bridge {
                                 }
                             }
             }
+            drop(listener);
             requests.abort_all();
             while requests.join_next().await.is_some() {}
             Ok(())
