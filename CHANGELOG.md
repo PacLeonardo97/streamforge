@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-08
+
+- Switch the `torrent` backend dependency to published `streamforge-librqbit = "=9.1.0"`
+  (which depends on `streamforge-librqbit-utp = "=0.7.0"` with `ringbuf >= 0.5.2`),
+  removing all root `[patch.crates-io]` overrides and making `streamforge-rs`
+  self-contained for registry consumers without manual patches.
+- Add bounded raw Opus to PCM decoder and typed raw PCM conversion in `ffmpeg`.
+- Drop the torrent HTTP bridge listener immediately on shutdown cancellation.
 - Require patched serde_json1.0.157 and align the separate fuzz backend graph;
   retain maintenance and license-policy findings without exceptions.
 - Correct UDP release tests to distinguish owned-handle cleanup from global port

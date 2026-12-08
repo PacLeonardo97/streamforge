@@ -6,6 +6,7 @@ import subprocess
 
 features = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
 backend = {"reqwest": {"http", "torrent"}, "librqbit": {"torrent"},
+           "streamforge-librqbit": {"torrent"},
            "webrtc": {"webrtc"}, "serde_json": {"ffmpeg", "webrtc", "torrent"},
            "uuid": {"torrent", "webrtc"}}
 # Some upstream crates use JSON/UUID internally. Exact absence is required only
@@ -19,7 +20,7 @@ for count in range(len(features) + 1):
         subprocess.run(["cargo", "check", "--lib", *args], check=True)
         tree = subprocess.check_output(["cargo", "tree", "--edges", "normal", "--prefix", "none", *args], text=True)
         names = {line.split()[0] for line in tree.splitlines() if line.strip()}
-        for package in ["reqwest", "librqbit", "webrtc"]:
+        for package in ["reqwest", "librqbit", "streamforge-librqbit", "webrtc"]:
             if not (selected & backend[package]) and package in names:
                 raise SystemExit(f"disabled backend {package} present for features {combination}")
 metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], text=True))

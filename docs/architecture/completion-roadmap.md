@@ -36,9 +36,9 @@ No suppression, remote workflow rerun, ruleset change or publication performed.
 | ID | Description | State | Dependencies | Files | Acceptance |
 | --- | --- | --- | --- | --- | --- |
 | A.1 | Current CI diagnosis | VALIDATED | None | docs/validation; .github/workflows | Identify every failing current job from full logs |
-| A.2 | Torrent backend distribution | IN_PROGRESS | A.1 | vendor/librqbit; Cargo.toml; Cargo.lock | Preserve progressive contracts in independently resolvable dependencies |
-| A.3 | Dependency security | IN_PROGRESS | A.1 | Cargo.toml; Cargo.lock; deny.toml | Refreshed audit and all-feature deny pass without exceptions |
-| A.4 | Independent archive and clean consumer | BLOCKED | A.2,A.3 | scripts/check-package.py; archive | Extracted crate compiles independently with supported features |
+| A.2 | Torrent backend distribution | VALIDATED | A.1 | Cargo.toml; Cargo.lock; fuzz/Cargo.toml; deny.toml | Preserve progressive contracts in independently resolvable dependencies (`streamforge-librqbit 9.1.0`, `streamforge-librqbit-utp 0.7.0`) |
+| A.3 | Dependency security | VALIDATED | A.1 | Cargo.toml; Cargo.lock; deny.toml | Refreshed audit and all-feature deny pass without exceptions (`advisories ok, bans ok, licenses ok, sources ok`) |
+| A.4 | Independent archive and clean consumer | VALIDATED | A.2,A.3 | scripts/check-package.py; archive | Extracted `streamforge-rs 0.2.0` crate compiles independently with all features and zero patches |
 
 Tests/results: historical evidence only unless recorded in the execution log below.
 Blockers: dependencies listed per record; no implied approval of exceptions.

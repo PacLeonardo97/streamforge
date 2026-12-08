@@ -1,6 +1,6 @@
 [package]
 name = "streamforge-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -38,7 +38,7 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-n
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "=0.7.1", optional = true }
 futures-util = { version = "0.3", optional = true }
-librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
+librqbit = { package = "streamforge-librqbit", version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
 librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"], optional = true }
 anyhow = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
@@ -138,12 +138,6 @@ name = "rtp"
 path = "benches/rtp.rs"
 harness = false
 required-features = ["rtp"]
-
-[patch.crates-io]
-librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }
-
-[patch.crates-io.librqbit]
-path = "vendor/librqbit"
 
 [[test]]
 name = "playback_e2e"

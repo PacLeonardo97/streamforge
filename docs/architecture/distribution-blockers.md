@@ -2,9 +2,23 @@
 
 ## Current status
 
-StreamForge can use its modified torrent backend locally, but the current
-`streamforge-rs` package is not self-contained for registry consumers. No
-publication or successful package verification is recorded by this investigation.
+Resolved on 2026-12-08 for `streamforge-rs 0.2.0`. With explicit owner authorization,
+the two required Apache-2.0 backend crates were published to crates.io:
+
+- `streamforge-librqbit-utp 0.7.0` (upstream `ikatson/librqbit-utp` revision
+  `06e1c53c8df6edb2830d6aab64a6d4bed8479908` with `ringbuf = "0.5.2"` and minimal
+  `--all-features` compilation fixes).
+- `streamforge-librqbit 9.1.0` (upstream `ikatson/rqbit` base
+  `4309d38769ef93f6ee4f01a1ab147009a197fa8f` plus all seven StreamForge progressive
+  streaming contracts, depending directly on `streamforge-librqbit-utp = "=0.7.0"`).
+
+`streamforge-rs 0.2.0` now depends directly on `streamforge-librqbit = "=9.1.0"`
+with no `[patch.crates-io]` overrides in `Cargo.toml` or `fuzz/Cargo.toml`, and
+`deny.toml` no longer requires any `allow-git` exception. `scripts/check-package.py`
+(`cargo package --all-features --locked` plus extracted archive verification) and
+an independent consumer build with `--features full` and zero patches both pass.
+
+Historical 2026-12-05 investigation context is retained below for traceability.
 
 The 2026-12-05 investigation ran:
 
