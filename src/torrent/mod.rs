@@ -113,7 +113,12 @@ impl Magnet {
         for tracker in &self.trackers {
             query.append_pair("tr", tracker);
         }
-        format!("magnet:?{}", query.finish())
+        // Only the fixed URN separators become literal. Hash and optional values
+        // stay escaped even when a caller manually constructs the public fields.
+        let query = query
+            .finish()
+            .replacen("xt=urn%3Abtih%3A", "xt=urn:btih:", 1);
+        format!("magnet:?{query}")
     }
 }
 fn normalize_hash(raw: &str) -> Result<String> {

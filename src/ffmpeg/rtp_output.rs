@@ -45,7 +45,8 @@ impl Default for Config {
 
 /// Owns the RTP and RTCP sockets for enabled media tracks.
 ///
-/// Reservations remain active for the lifetime of this output.
+/// Reservations remain active for the lifetime of this output. Drop closes the
+/// owned sockets; unrelated allocators may immediately acquire their addresses.
 pub struct RtpOutput {
     video: Option<SocketPair>,
     audio: Option<SocketPair>,
@@ -255,26 +256,32 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_output_releases_all_ports() {
-        let output = RtpOutput::bind(Config::default()).await.unwrap();
-
+        let resources = ResourceObserver::new();
+        let output = RtpOutput::bind_observed(Config::default(), resources.clone())
+            .await
+            .unwrap();
         let video = output.video().unwrap();
         let audio = output.audio().unwrap();
-
         let addresses = [
             video.rtp_addr().unwrap(),
             video.rtcp_addr().unwrap(),
             audio.rtp_addr().unwrap(),
             audio.rtcp_addr().unwrap(),
         ];
-
-        drop(output);
-
-        let mut sockets = Vec::new();
-
         for address in addresses {
-            sockets.push(tokio::net::UdpSocket::bind(address).await.unwrap());
+            assert_eq!(
+                tokio::net::UdpSocket::bind(address)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::AddrInUse
+            );
         }
-
-        assert_eq!(sockets.len(), 4);
+        assert_eq!(resources.snapshot().owned_socket_handles, 4);
+        drop(output);
+        let released = resources.snapshot();
+        assert_eq!(released.owned_socket_handles, 0);
+        assert_eq!(released.bound, released.released);
+        assert_eq!(released.transferred, 0);
     }
 }

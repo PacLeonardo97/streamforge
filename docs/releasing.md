@@ -1,8 +1,8 @@
 # Controlled releases of streamforge-rs
 
 The root package is `streamforge-rs`; Rust imports use `streamforge_rs`. The GitHub
-repository remains https://github.com/PacLeonardo97/streamforge. Initial version is
-0.1.0. Only one crate is published; the separate fuzz harness is never published.
+repository remains https://github.com/PacLeonardo97/streamforge. Version 0.1.0 is already published and immutable. A new version must be
+reviewed and approved; X.Y.Z below denotes that future version. Only one crate is published; the separate fuzz harness is never published.
 No command in this guide is authorization to publish during implementation.
 
 ## Manual setup by the owner
@@ -40,28 +40,28 @@ third-party source and notices remain under their own licenses.
 
 After explicit owner authorization to commit/push, land the reviewed release commit
 on protected main through the normal process. Do not rewrite history or bypass
-branch protection. Verify version 0.1.0 is still unused on crates.io:
+branch protection. Verify the approved future version X.Y.Z is unused on crates.io:
 
 ```sh
-python3 scripts/check-release.py --version 0.1.0 --check-registry
+python3 scripts/check-release.py --version X.Y.Z --check-registry
 ```
 
 Availability is a point-in-time check, not a reservation. Existing or yanked
 versions cannot be overwritten. If the name/version conflicts, stop for an owner
 version/name decision rather than attempting to publish it.
 
-## First approved 0.1.0 publication
+## Next explicitly approved publication
 
 Only after explicit approval of the exact release commit and publication:
 
 ```sh
-git tag -a v0.1.0 APPROVED_MAIN_COMMIT_SHA -m "Release streamforge-rs 0.1.0"
-git push origin refs/tags/v0.1.0
-gh workflow run release.yml --repo PacLeonardo97/streamforge --ref v0.1.0 -f version=0.1.0 -F confirm_publish=true
+git tag -a vX.Y.Z APPROVED_MAIN_COMMIT_SHA -m "Release streamforge-rs X.Y.Z"
+git push origin refs/tags/vX.Y.Z
+gh workflow run release.yml --repo PacLeonardo97/streamforge --ref vX.Y.Z -f version=X.Y.Z -F confirm_publish=true
 ```
 
 Alternatively open Actions → Publish streamforge-rs → Run workflow, select the
-**v0.1.0 tag**, enter `0.1.0`, and explicitly check confirm_publish. Selecting a
+**vX.Y.Z tag**, enter `X.Y.Z`, and explicitly check confirm_publish. Selecting a
 branch, a mismatched tag/version/SHA, a non-main commit, or an existing crate
 version fails immediately. Dispatching the workflow from an arbitrary feature
 branch cannot reach the publishing step.
@@ -87,19 +87,19 @@ group serializes publication attempts, and duplicate versions are rejected again
 after waiting for approval. crates.io also rejects immutable-version overwrites.
 
 After successful publication, the same job creates a GitHub Release for the existing
-`v0.1.0` tag using CHANGELOG.md, or associates/publishes an existing matching draft.
+`vX.Y.Z` tag using CHANGELOG.md, or associates/publishes an existing matching draft.
 No tags, real crate publication or GitHub Releases were created during implementation.
 
 ## Verify and recover
 
-Check the workflow result, https://crates.io/crates/streamforge-rs/0.1.0,
-https://docs.rs/streamforge-rs/0.1.0/streamforge_rs/, and the matching GitHub Release.
+Check the workflow result, https://crates.io/crates/streamforge-rs/X.Y.Z,
+https://docs.rs/streamforge-rs/X.Y.Z/streamforge_rs/, and the matching GitHub Release.
 In a fresh project, verify default, selected features and full installation:
 
 ```sh
-cargo add streamforge-rs@0.1.0
-cargo add streamforge-rs@0.1.0 --features torrent,ffmpeg
-cargo add streamforge-rs@0.1.0 --features full
+cargo add streamforge-rs@X.Y.Z
+cargo add streamforge-rs@X.Y.Z --features torrent,ffmpeg
+cargo add streamforge-rs@X.Y.Z --features full
 ```
 
 If crates.io publication succeeded but GitHub Release creation failed, **do not

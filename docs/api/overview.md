@@ -56,7 +56,8 @@ return errors; no codec substitution is silent. `compiled_accelerators` is only
 inventory. `ffmpeg::hardware::Manager` additionally validates exact video configurations through generated encode/decode probes before selecting an encoder. Ordinary `Ffmpeg::convert` retains its software behavior. See ADR 0008 for evidence and fallback limits.
 
 `Continuity` rewrites one ordered RTP track without allocation. Input ordering is
-the caller's responsibility; it does not implement a jitter buffer. VP8 PictureID
+the caller's responsibility. Optional `rtp::jitter::Buffer` can reorder raw RTP
+receive packets before downstream ordered processing; it is separate from continuity. VP8 PictureID
 updates per timestamp/frame and survives `segment()`. `Pacer` accepts an explicit
 clock and shared monotonic origin; it rejects backward/reordered timestamps over
 half a wrap and observes cancellation.
@@ -185,3 +186,38 @@ prove a network write or remote rendering, and listed workers exclude removal
 already in progress. No metrics server or global per-viewer history is installed.
 CPU, RSS, total descriptors, physical disk and remote rendering require separate
 measurement. See [ADR 0010](../decisions/0010-webrtc-feedback-and-resource-observations.md).
+
+
+## Optional raw RTP receive buffer
+
+`rtp::jitter::Buffer` is opt-in and anchors one SSRC, payload type and sequence
+from its first admitted datagram. Its `Config` limits packet count, payload bytes,
+complete datagram size and missing-sequence wait. `push` validates before copying;
+full queues reject the new packet without evicting admitted data. `pop` returns
+ordered owned datagrams, or waits until a gap deadline before explicitly counting
+skipped sequences. Supply a monotonic `Instant` and cancellation token on every
+operation. Cancellation releases retention; `clear` resets identity and clock.
+
+Earlier-than-anchor and half-cycle-ambiguous sequences are late. A caller must
+poll to enforce the gap deadline; this is not fixed playout delay, decoding or
+rendered A/V synchronization. Metadata and allocation overhead are not payload
+bytes or RSS. Do not wrap WebRTC's receive handling in another jitter buffer.
+Real loopback UDP tests exercise reordering, wrap, duplicates, loss deadlines,
+backpressure rejection and cleanup with a controlled observation clock.
+
+
+## Raw RTCP sender-clock correlation
+
+`rtp::sync::SenderReport::parse_compound` extracts bounded SR scalars from raw
+RTCP. `Mapping` requires the negotiated raw SSRC/rate, an explicitly shared
+clock-domain identifier and restart epoch, freshness/horizon limits and a drift
+policy. Observe authorized reports using monotonic local receive time, then map
+raw RTP timestamps into modulo NTP fixed point. `RemoteTime::offset` compares
+sender times only within the same declared domain/epoch. At least two reports
+spanning the configured baseline are required for `drift_ppm`.
+
+This is raw sender-clock correlation before continuity rewriting. No NTP era,
+network RTT, decoder playout, remote rendering or automatic drift correction is
+inferred. Recreate the mapping with a new epoch on source reset. Do not forward
+raw sender reports into rewritten WebRTC streams. See ADR0011 and the actual
+FFmpeg SR/RTP integration test for validation boundaries.

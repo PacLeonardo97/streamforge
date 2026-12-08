@@ -21,3 +21,9 @@ bench = false
 
 [workspace]
 members = ["."]
+
+# Development workspace roots do not inherit the library's backend patches.
+# Keep this harness on the same reviewed progressive/security backend sources.
+[patch.crates-io]
+librqbit = { path = "../vendor/librqbit" }
+librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }

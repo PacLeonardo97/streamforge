@@ -1,6 +1,7 @@
 //! External FFmpeg/FFprobe operations with bounded pipes and explicit child reaping.
-//! Inputs in this API are local files. Network sources should be opened through
-//! a policy-enforcing provider/bridge before being passed to a media pipeline.
+//! Inputs are local files, owned bridges or borrowed sequential readers. Network
+//! sources must be opened through a policy-enforcing provider/bridge before
+//! passing their bytes to a media pipeline.
 use crate::core::{CancellationToken, Error, MediaTrack, Metadata, Result};
 use serde::Deserialize;
 use std::{
@@ -250,6 +251,7 @@ async fn supervise_stream<T>(
     timeout: Duration,
     stderr_bytes: usize,
     cancel: &CancellationToken,
+    encoder_finished: Option<&CancellationToken>,
 ) -> Result<T> {
     let output_finished = CancellationToken::new();
 
@@ -285,7 +287,7 @@ async fn supervise_stream<T>(
 
                 tokio::pin!(wait);
 
-                tokio::select! {
+                let status = tokio::select! {
                     biased;
                     result = &mut wait => result.map_err(Error::Io),
                     () = output_finished.cancelled() => {
@@ -297,7 +299,16 @@ async fn supervise_stream<T>(
                         .map_err(|_| Error::Timeout)?
                         .map_err(Error::Io)
                     }
+                }?;
+                if !status.success() {
+                    return Err(Error::Provider(format!(
+                        "media subprocess exited with {status}"
+                    )));
                 }
+                if let Some(finished) = encoder_finished {
+                    finished.cancel();
+                }
+                Ok::<_, Error>(status)
             },
         )?;
 
@@ -319,6 +330,62 @@ async fn supervise_stream<T>(
     reap_failed_child(child, &result).await?;
 
     result
+}
+
+// One bounded feed future, owned by the supervising operation rather than a
+// detached task. Cancellation/error drops stdin before child cleanup completes.
+async fn feed_stdin(
+    reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
+    stdin: Option<tokio::process::ChildStdin>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    encoder_finished: &CancellationToken,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(reader) = reader else {
+        return Ok(());
+    };
+    let mut stdin = stdin.ok_or(Error::Task)?;
+    let mut buffer = vec![0_u8; 8192].into_boxed_slice();
+    loop {
+        // Provider errors are polled before normal encoder completion: a source
+        // BrokenPipe is an input failure, distinct from our child's closed stdin.
+        let count = tokio::select! { biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            result = crate::core::bounded(cancel, timeout, async { reader.read(&mut buffer).await.map_err(Error::Io) }) => result?,
+            () = encoder_finished.cancelled() => return Ok(()),
+        };
+        if count == 0 {
+            break;
+        }
+        let written = tokio::select! { biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            result = crate::core::bounded(cancel, timeout, async { stdin.write_all(&buffer[..count]).await.map_err(Error::Io) }) => result,
+            () = encoder_finished.cancelled() => return Ok(()),
+        };
+        match written {
+            Ok(()) => {}
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                // Only the supervisor's observed successful exit can establish
+                // normal input closure. Nonzero exit fails its sibling future.
+                match crate::core::bounded(cancel, timeout, async {
+                    encoder_finished.cancelled().await;
+                    Ok(())
+                })
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => return Err(Error::Io(error)),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    crate::core::bounded(cancel, timeout, async {
+        stdin.shutdown().await.map_err(Error::Io)
+    })
+    .await
 }
 
 impl Ffmpeg {
@@ -931,6 +998,7 @@ impl Ffmpeg {
             self.config.timeout,
             self.config.stderr_bytes,
             cancel,
+            None,
         )
         .await;
         child.finish(&result, false);
@@ -1203,6 +1271,7 @@ impl Ffmpeg {
             (input.as_os_str().to_owned(), "file,pipe,udp,rtp"),
             options,
             cancel,
+            None,
         )
         .await
     }
@@ -1220,11 +1289,49 @@ impl Ffmpeg {
         options: &RtpEncode,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.rtp_input((bridge.url().into(), "http,tcp,udp,rtp"), options, cancel)
+        self.rtp_input(
+            (bridge.url().into(), "http,tcp,udp,rtp"),
+            options,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Encode a borrowed sequential provider stream to explicit VP8/Opus RTP.
+    /// The reader remains caller-owned. Input protocols are restricted to `pipe`
+    /// and the existing media-format allowlist; only explicit RTP targets permit
+    /// output network access. No temporary input file or complete input buffer is
+    /// created. Feeding uses one 8 KiB buffer and applies read/write inactivity
+    /// limits alongside the existing media-progress monitor and process budget.
+    ///
+    /// # Errors
+    /// Seeking is rejected before reading or spawning. Invalid options, provider
+    /// errors (including provider BrokenPipe), cancellation and inactivity fail
+    /// the operation and kill/reap its owned encoder before releasing its permit.
+    /// Normal encoder completion stops feeding without requiring provider EOF.
+    /// A closed encoder stdin is normal only after observed successful child exit
+    /// and valid output processing; nonzero exit or output errors remain failures.
+    /// Partial RTP delivery before failure is possible; UDP is not acknowledged.
+    pub async fn rtp_reader(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin + Send),
+        options: &RtpEncode,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if options.seek.is_some() {
+            return Err(Error::Unsupported("seeking a sequential RTP input"));
+        }
+        self.rtp_input(("pipe:0".into(), "pipe"), options, cancel, Some(reader))
             .await
     }
 
-    async fn run_rtp_progress(&self, args: &[OsString], cancel: &CancellationToken) -> Result<()> {
+    async fn run_rtp_progress(
+        &self,
+        args: &[OsString],
+        cancel: &CancellationToken,
+        input_reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
+    ) -> Result<()> {
         let _permit = self.process_permit(cancel).await?;
 
         if cancel.is_cancelled() {
@@ -1233,23 +1340,43 @@ impl Ffmpeg {
 
         let mut child = Command::new(&self.config.ffmpeg)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input_reader.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map(|child| self.track_child(child))?;
 
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(Error::Task)?;
         let stderr = child.stderr.take().ok_or(Error::Task)?;
 
+        let encoder_finished = CancellationToken::new();
+        let operation = async {
+            tokio::try_join!(
+                monitor_rtp_progress(stdout, self.config.timeout),
+                feed_stdin(
+                    input_reader,
+                    stdin,
+                    self.config.timeout,
+                    cancel,
+                    &encoder_finished
+                )
+            )?;
+            Ok(())
+        };
         let result = supervise_stream(
             &mut child,
             stderr,
-            monitor_rtp_progress(stdout, self.config.timeout),
+            operation,
             self.config.timeout,
             self.config.stderr_bytes,
             cancel,
+            Some(&encoder_finished),
         )
         .await;
         child.finish(&result, false);
@@ -1261,6 +1388,7 @@ impl Ffmpeg {
         (input, protocols): (OsString, &str),
         options: &RtpEncode,
         cancel: &CancellationToken,
+        input_reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
     ) -> Result<()> {
         if options.video.is_none() && options.audio.is_none()
             || options.threads == 0
@@ -1324,6 +1452,10 @@ impl Ffmpeg {
             (options.audio.as_ref(), false),
         ] {
             if let Some(target) = target {
+                // This output whitelist cannot grant network protocols to pipe:0.
+                if input_reader.is_some() {
+                    args.extend(words(&["-protocol_whitelist", "udp,rtp"]));
+                }
                 if let Some(duration) = options.duration {
                     args.extend(words(&["-t", &duration.as_secs_f64().to_string()]));
                 }
@@ -1362,7 +1494,7 @@ impl Ffmpeg {
                 ]));
             }
         }
-        self.run_rtp_progress(&args, cancel).await
+        self.run_rtp_progress(&args, cancel, input_reader).await
     }
 }
 

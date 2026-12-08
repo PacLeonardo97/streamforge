@@ -43,7 +43,7 @@ librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha
 anyhow = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 bytes = { version = "1", optional = true }
 rtc = { version = "=0.21.2", optional = true }
 async-trait = { version = "=0.1.92", optional = true }
@@ -179,3 +179,18 @@ required-features = ["torrent"]
 name = "rtp_resources"
 path = "tests/integration/rtp_resources.rs"
 required-features = ["rtp"]
+
+[[test]]
+name = "rtp_receive"
+path = "tests/integration/rtp_receive.rs"
+required-features = ["rtp"]
+
+[[test]]
+name = "rtcp_sync"
+path = "tests/integration/rtcp_sync.rs"
+required-features = ["rtp"]
+
+[[test]]
+name = "rtp_reader"
+path = "tests/integration/rtp_reader.rs"
+required-features = ["ffmpeg", "rtp"]

@@ -121,7 +121,8 @@ impl OwnedSocket {
 /// An exclusively owned loopback RTP/RTCP socket pair.
 ///
 /// Both sockets remain bound for the lifetime of this value.
-/// Dropping the pair releases both ports.
+/// Dropping the pair closes its owned sockets. Released addresses may immediately
+/// be acquired by unrelated operations; no reservation survives the drop.
 #[derive(Debug)]
 pub struct SocketPair {
     rtp: OwnedSocket,
@@ -301,18 +302,22 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_pair_releases_both_ports() {
-        let pair = SocketPair::bind().await.unwrap();
-
-        let rtp = pair.rtp_addr().unwrap();
-        let rtcp = pair.rtcp_addr().unwrap();
-
+        let resources = ResourceObserver::new();
+        let pair = SocketPair::bind_observed(resources.clone()).await.unwrap();
+        for address in [pair.rtp_addr().unwrap(), pair.rtcp_addr().unwrap()] {
+            assert_eq!(
+                UdpSocket::bind(address).await.unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+        }
+        assert_eq!(resources.snapshot().owned_socket_handles, 2);
         drop(pair);
-
-        let first = UdpSocket::bind(rtp).await.unwrap();
-        let second = UdpSocket::bind(rtcp).await.unwrap();
-
-        assert_eq!(first.local_addr().unwrap(), rtp);
-        assert_eq!(second.local_addr().unwrap(), rtcp);
+        let released = resources.snapshot();
+        assert_eq!(released.owned_socket_handles, 0);
+        assert_eq!(released.bound, released.released);
+        assert_eq!(released.transferred, 0);
+        // Reclaiming these ephemeral addresses is not a valid release check:
+        // other concurrent allocators may already own them.
     }
 
     #[tokio::test]

@@ -66,3 +66,29 @@ ignored). An initial cleanup assertion failed once and remains unexplained.
 No production mechanism or frozen debt entry was replaced. Dependency audit of
 this source-resolved graph failed with nine advisory occurrences; see the
 consumer's docs/STREAMFORGE_STAGE8_LOCAL.md and the consolidated execution record.
+
+
+## Current production seam classification — 2026-12-08
+
+This table supersedes stale missing-capability descriptions in the initial
+inventory above, without treating adapter tests as production replacement.
+
+| Concrete consumer mechanism | Classification | Evidence / next requirement |
+| --- | --- | --- |
+| infrastructure/audio_probe.rs::inspect_audio | ALREADY_DELEGATED | Shared public FFprobe API; application duration policy remains |
+| infrastructure/video_probe.rs::{probe_video,generate_thumbnail} | ALREADY_DELEGATED | Public probe/JPEG APIs; application file persistence remains |
+| infrastructure/teamspeak/webrtc_publisher.rs::write_*_rtp / offer/answer | ALREADY_DELEGATED | Public Publisher owns peers; wrapper owns TeamSpeak notification order |
+| domain/video/rtp_continuity.rs::rewrite_packet | REPLACE_WITH_STREAMFORGE | Continuity already delegates; historical extra offsets still remain in adapter |
+| domain/audio/ogg_opus.rs::OggOpusReader | ALREADY_DELEGATED | Actual playback path uses bounded shared parser; application error/raw-packet adapter remains |
+| domain/audio/playback.rs live encoder/clock | MISSING_LIBRARY_CAPABILITY | Public Opus stream exists; prove exact TeamSpeak packet/timing/control parity before replacement |
+| domain/video/pipeline.rs mixed PCM/RTP process | MISSING_LIBRARY_CAPABILITY | Existing separate public outputs do not prove one-process mixed output parity |
+| domain/torrent/engine.rs session/discovery | BLOCKED_BY_SECURITY | ADR0006 effective destination hooks remain incomplete; public contact checks are not egress filtering |
+| domain/torrent/magnet.rs::parse_magnet | REPLACE_WITH_STREAMFORGE | Generic exact-length parsing still needs API parity review |
+| infrastructure/hardware/capabilities.rs generic probes | REPLACE_WITH_STREAMFORGE | Existing exact-config library probes; preserve full codec coverage and app snapshot behavior |
+| Published production dependency switch | BLOCKED_BY_DISTRIBUTION | Engine/UTP candidate dependencies not available independently in registry |
+| TeamSpeak signaling/auth/queue/history/SQLite/provider resolution | KEEP_APPLICATION_SPECIFIC | No library knowledge of application contracts or yt-dlp |
+
+DHT contacts, connected RTCP decisions and scoped resource APIs are implemented in
+the current library. Their absence is no longer a valid missing-library reason.
+Actual production paths must still adopt and validate them. Dependency security
+updates in Soundbar pass97 local tests but do not remove frozen migration debt.

@@ -6,11 +6,7 @@ use super::{
 };
 use crate::{CancellationToken, Error, Result};
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::mpsc,
-};
+use tokio::{io::AsyncRead, process::Command, sync::mpsc};
 /// Opus packet duration supported by libopus. Coded duration is independent of
 /// pre-skip and final presentation trimming.
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +126,8 @@ impl Ffmpeg {
     /// Encode a sequential provider byte stream through owned FFmpeg stdin.
     /// Seeking is explicitly unsupported. The provider retains reader ownership;
     /// this operation bounds transfer buffers and observes read/write inactivity.
+    /// Successful encoder completion stops feeding without requiring provider EOF.
+    /// Provider read errors remain failures, including a provider's BrokenPipe.
     pub async fn opus_stream_reader(
         &self,
         reader: &mut (impl AsyncRead + Unpin + Send),
@@ -268,28 +266,14 @@ impl Ffmpeg {
             }
             Ok(stats)
         };
-        let feeding = async {
-            let Some(reader) = input_reader else {
-                return Ok(());
-            };
-            let mut stdin = stdin.ok_or(Error::Task)?;
-            let mut buffer = vec![0u8; 8192].into_boxed_slice();
-            loop {
-                let count = crate::core::bounded(cancel, self.config.timeout, async {
-                    reader.read(&mut buffer).await.map_err(Error::Io)
-                })
-                .await?;
-                if count == 0 {
-                    break;
-                }
-                crate::core::bounded(cancel, self.config.timeout, async {
-                    stdin.write_all(&buffer[..count]).await.map_err(Error::Io)
-                })
-                .await?;
-            }
-            stdin.shutdown().await?;
-            Ok::<_, Error>(())
-        };
+        let encoder_finished = CancellationToken::new();
+        let feeding = super::feed_stdin(
+            input_reader,
+            stdin,
+            self.config.timeout,
+            cancel,
+            &encoder_finished,
+        );
         let operation = async {
             let (stats, ()) = tokio::try_join!(forwarding, feeding)?;
             Ok(stats)
@@ -301,6 +285,7 @@ impl Ffmpeg {
             self.config.timeout,
             self.config.stderr_bytes,
             cancel,
+            Some(&encoder_finished),
         )
         .await;
         child.finish(&result, false);

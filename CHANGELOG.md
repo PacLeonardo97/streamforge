@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Require patched serde_json1.0.157 and align the separate fuzz backend graph;
+  retain maintenance and license-policy findings without exceptions.
+- Correct UDP release tests to distinguish owned-handle cleanup from global port
+  reservation, and handle bounded advisory peer-unreachable DHT fixture events.
+- Add bounded raw RTCP Sender Report parsing and explicit sender-clock mapping,
+  wrap/freshness validation and measured report-baseline drift.
+- Add opt-in bounded raw RTP receive reordering with explicit gap expiry, retention
+  statistics, half-cycle handling and cancellation cleanup.
+- Add the permanent completion checkpoint and review-only backend candidate
+  preparation with provenance, preserved licenses and independent verification.
+
 - Add explicit bounded DHT bootstrap-contact checkpoints with memory/file stores,
   version/corruption validation and atomic owned-file publication; preserve public
   discovery consent and document remaining transport/privacy boundaries.

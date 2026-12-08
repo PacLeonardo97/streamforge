@@ -1,4 +1,8 @@
 //! Validated RTP packets, segment continuity and cancellation-aware pacing.
+/// Optional bounded reordering for raw RTP receivers; never inserted around WebRTC.
+pub mod jitter;
+/// Raw RTCP Sender Report clock mapping with explicit clock domains and epochs.
+pub mod sync;
 /// Owned loopback RTP and RTCP socket pairs.
 pub mod transport;
 

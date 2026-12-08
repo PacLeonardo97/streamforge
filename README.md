@@ -32,7 +32,7 @@ Default features are empty. `core` and root contract reexports are always availa
 | `http` | Sequential HTTP(S) sources with destination allowlists and DNS pinning |
 | `torrent` | librqbit metadata/readers, bounded progressive storage, Range bridge and optional bounded DHT contact checkpoints |
 | `ffmpeg` | External FFmpeg/FFprobe probing, transformations, thumbnails, continuous PCM/Opus, validated hardware selection and RTP output |
-| `rtp` | Packet validation, segment/VP8 continuity and pacing |
+| `rtp` | Packet validation, segment/VP8 continuity, pacing and optional bounded raw-receive reordering |
 | `webrtc` | Bounded VP8/Opus publishing, SDP/ICE, peer lifecycle, reusable media pipeline and serialized playback, receiver feedback and explicit adaptation |
 | `full` | All five optional modules |
 
