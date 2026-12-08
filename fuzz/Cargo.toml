@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-streamforge-rs = { version = "=0.1.0", path = "..", features = ["rtp", "torrent"] }
+streamforge-rs = { version = "=0.2.0", path = "..", features = ["rtp", "torrent"] }
 
 [[bin]]
 name = "packet_and_range"

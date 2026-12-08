@@ -1,7 +1,15 @@
 //! librqbit-backed torrent inputs with explicit ownership and logical RAM admission.
-//! The memory backend reserves the whole torrent, not an evicting partial cache.
+//! Supports whole-payload storage and bounded progressive piece storage.
+//! Progressive mode downloads pieces requested by active reader windows.
 //! No media files are written to disk. Logical allocation accounting is not RSS.
+pub mod cache;
+/// Explicit bootstrap-contact checkpoint configuration.
+pub mod dht;
+/// Bounded in-memory/file stores for optional public DHT contacts.
+pub mod dht_store;
 pub mod http;
+pub mod progressive;
+mod read_metrics;
 mod storage;
 use crate::core::{Budget, CancellationToken, Error, Reader, Result};
 use librqbit::{
@@ -21,6 +29,9 @@ pub struct Magnet {
     pub hash: String,
     /// Optional display name.
     pub name: Option<String>,
+    /// Optional positive size declared by the magnet's xl parameter.
+    /// This is an untrusted hint, not verified torrent metadata.
+    pub exact_length: Option<u64>,
     /// Tracker URLs, not automatically trusted.
     pub trackers: Vec<String>,
 }
@@ -28,6 +39,7 @@ impl Magnet {
     /// Parse hex/base32 v1 magnets with bounded URI and tracker counts.
     /// Conflicting hashes, malformed hashes and unsupported trackers are rejected.
     pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
         if raw.len() > 8192 {
             return Err(Error::Exhausted("magnet bytes"));
         }
@@ -37,6 +49,7 @@ impl Magnet {
         }
         let mut hash = None;
         let mut name = None;
+        let mut exact_length = None;
         let mut trackers = Vec::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -53,7 +66,19 @@ impl Magnet {
                     }
                     hash = Some(normalized);
                 }
-                "dn" => name = Some(value.into_owned()),
+                "dn" => {
+                    let cleaned = value.trim();
+                    if !cleaned.is_empty() {
+                        name = Some(cleaned.to_owned());
+                    }
+                }
+                "xl" => {
+                    if let Ok(length) = value.parse::<u64>()
+                        && length > 0
+                    {
+                        exact_length = Some(length);
+                    }
+                }
                 "tr" => {
                     if trackers.len() >= 32 {
                         return Err(Error::Exhausted("tracker count"));
@@ -71,6 +96,7 @@ impl Magnet {
         Ok(Self {
             hash: hash.ok_or_else(|| Error::Invalid("missing BTIH".into()))?,
             name,
+            exact_length,
             trackers,
         })
     }
@@ -81,10 +107,18 @@ impl Magnet {
         if let Some(name) = &self.name {
             query.append_pair("dn", name);
         }
+        if let Some(length) = self.exact_length {
+            query.append_pair("xl", &length.to_string());
+        }
         for tracker in &self.trackers {
             query.append_pair("tr", tracker);
         }
-        format!("magnet:?{}", query.finish())
+        // Only the fixed URN separators become literal. Hash and optional values
+        // stay escaped even when a caller manually constructs the public fields.
+        let query = query
+            .finish()
+            .replacen("xt=urn%3Abtih%3A", "xt=urn:btih:", 1);
+        format!("magnet:?{query}")
     }
 }
 fn normalize_hash(raw: &str) -> Result<String> {
@@ -166,11 +200,59 @@ impl Default for Config {
         }
     }
 }
-/// A bounded session factory; clones of a budget are shared across active torrents.
+/// Configuration for bounded progressive torrent readers.
+#[derive(Clone, Copy, Debug)]
+pub struct ProgressiveConfig {
+    /// Maximum read-ahead window in bytes per reader.
+    pub read_ahead_bytes: u64,
+    /// Maximum simultaneously admitted download pieces per torrent.
+    pub max_inflight_pieces: std::num::NonZeroUsize,
+}
+
+impl Default for ProgressiveConfig {
+    fn default() -> Self {
+        Self {
+            read_ahead_bytes: 4 * 1024 * 1024,
+            max_inflight_pieces: std::num::NonZeroUsize::new(4).expect("positive constant"),
+        }
+    }
+}
+
+/// Instantaneous logical ownership observations shared by one engine.
+/// Fields are loaded independently and are not a transactionally consistent view.
+/// No field represents process RSS, disk use, peers or backend task counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineResources {
+    /// Configured concurrent session admission permits.
+    pub session_limit: usize,
+    /// Held permits, including metadata startup, returned torrents and explicit
+    /// shutdown until it returns. Dropping a torrent releases its permit; this
+    /// does not establish that every backend task has exited.
+    pub admitted_sessions: usize,
+    /// Shared configured logical storage reservation limit.
+    pub logical_payload_limit_bytes: u64,
+    /// Shared reserved storage bytes including accounted allocation overhead,
+    /// not just verified/retained payload pieces.
+    /// Readers may retain storage after the torrent owner is dropped.
+    pub logical_payload_reserved_bytes: u64,
+    /// Live reader wrappers successfully returned by public `open_reader` calls,
+    /// including readers opened by the Range bridge. Backend internal readers
+    /// and pending reader creation are excluded.
+    pub active_readers: usize,
+    /// Cumulative bytes successfully read through those wrappers, including
+    /// repeated reads after seek. Saturates at `u64::MAX`; never resets on drop.
+    /// This measures delivery to callers, not network download or remote playback.
+    pub delivered_bytes: u64,
+}
+
+/// A bounded session factory with shared logical storage and reader counters.
 pub struct Engine {
     config: Config,
+    reader_counters: Arc<read_metrics::Counters>,
     budget: Budget,
     slots: Arc<Semaphore>,
+    progressive: Option<ProgressiveConfig>,
+    dht_contacts: Option<Arc<dht::Contacts>>,
 }
 /// Selected-file description established from real torrent metadata.
 #[derive(Clone, Debug)]
@@ -188,10 +270,14 @@ pub struct File {
 /// Drop requests cancellation; call shutdown to await cleanup.
 pub struct Torrent {
     session: Arc<Session>,
+    reader_counters: Arc<read_metrics::Counters>,
     handle: Arc<ManagedTorrent>,
     cancel: CancellationToken,
     files: Vec<File>,
     state: Arc<Mutex<Option<Arc<storage::Data>>>>,
+    progressive_state: Arc<Mutex<Option<Arc<storage_adapter::Data>>>>,
+    progressive: Option<ProgressiveConfig>,
+    dht_contacts: Option<Arc<dht::Contacts>>,
     _slot: OwnedSemaphorePermit,
     timeout: Duration,
 }
@@ -212,12 +298,70 @@ impl Engine {
             return Err(Error::Invalid("torrent limits must be positive".into()));
         }
         Ok(Self {
+            reader_counters: Arc::new(read_metrics::Counters::default()),
             budget: Budget::new("torrent RAM", config.memory_bytes),
             slots: Arc::new(Semaphore::new(config.sessions)),
             config,
+            progressive: None,
+            dht_contacts: None,
         })
     }
-    /// Logical reserved storage bytes, including conservative bookkeeping charges.
+    /// Attach optional bootstrap-contact persistence. Public discovery must already
+    /// be explicitly enabled. Private metadata is rejected before session startup.
+    /// This is not restoration of routing buckets or a transport egress policy.
+    pub fn with_dht_contacts(mut self, contacts: Arc<dht::Contacts>) -> Result<Self> {
+        if !self.config.public_discovery {
+            return Err(Error::Invalid(
+                "DHT contact persistence requires explicit public discovery".into(),
+            ));
+        }
+        self.dht_contacts = Some(contacts);
+        Ok(self)
+    }
+    /// Create an engine that downloads only requested torrent pieces.
+    ///
+    /// Progressive mode is consumer-only and does not support seeding.
+    /// The logical payload budget is shared across sessions.
+    /// Verified pieces outside active reader windows may be evicted
+    /// and downloaded again when requested.
+    pub fn new_progressive(config: Config, progressive: ProgressiveConfig) -> Result<Self> {
+        if config.seed {
+            return Err(Error::Invalid(
+                "progressive storage does not support seeding".into(),
+            ));
+        }
+
+        if progressive.read_ahead_bytes == 0
+            || progressive.read_ahead_bytes > config.memory_bytes
+            || config.memory_bytes < u64::from(config.piece_bytes)
+        {
+            return Err(Error::Invalid("invalid progressive storage limits".into()));
+        }
+
+        let mut engine = Self::new(config)?;
+        engine.progressive = Some(progressive);
+
+        Ok(engine)
+    }
+
+    /// Read bounded logical resource counters without starting any work.
+    pub fn resources(&self) -> EngineResources {
+        use std::sync::atomic::Ordering;
+        EngineResources {
+            session_limit: self.config.sessions,
+            admitted_sessions: self
+                .config
+                .sessions
+                .saturating_sub(self.slots.available_permits()),
+            logical_payload_limit_bytes: self.budget.limit(),
+            logical_payload_reserved_bytes: self.budget.used(),
+            active_readers: self.reader_counters.readers.load(Ordering::Relaxed),
+            delivered_bytes: self.reader_counters.delivered.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Logical reserved storage bytes, including payload reservations.
+    /// This value does not represent total process RSS.
     pub fn reserved_bytes(&self) -> u64 {
         self.budget.used()
     }
@@ -231,6 +375,15 @@ impl Engine {
     ) -> Result<Torrent> {
         if bytes.len() > self.config.metadata_bytes {
             return Err(Error::Exhausted("torrent metadata"));
+        }
+        if self.config.public_discovery {
+            let metadata = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)
+                .map_err(|_| Error::Invalid("invalid torrent metadata".into()))?;
+            if metadata.info.data.private {
+                return Err(Error::Invalid(
+                    "private torrent cannot use public discovery".into(),
+                ));
+            }
         }
         self.open(AddTorrent::from_bytes(bytes), peers, cancel)
             .await
@@ -266,11 +419,29 @@ impl Engine {
             .map_err(|_| Error::Exhausted("torrent sessions"))?;
         let cancel = parent.child_token();
         let state = Arc::new(Mutex::new(None));
-        let factory = storage::MemoryFactory {
-            budget: self.budget.clone(),
-            max_files: self.config.files,
-            max_piece: self.config.piece_bytes,
-            state: state.clone(),
+        let progressive_state = Arc::new(Mutex::new(None));
+
+        let factory = if self.progressive.is_some() {
+            upstream(storage_adapter::ProgressiveStorageFactory::new(
+                self.budget.clone(),
+                self.config.files,
+                u64::from(self.config.piece_bytes),
+            ))?
+            .with_state(progressive_state.clone())
+            .boxed()
+        } else {
+            storage::MemoryFactory {
+                budget: self.budget.clone(),
+                max_files: self.config.files,
+                max_piece: self.config.piece_bytes,
+                state: state.clone(),
+            }
+            .boxed()
+        };
+
+        let bootstrap = match &self.dht_contacts {
+            Some(contacts) => Some(contacts.bootstrap(&cancel).await?),
+            None => None,
         };
         let session = crate::core::bounded(&cancel, self.config.timeout, async {
             upstream(
@@ -278,14 +449,14 @@ impl Engine {
                     std::env::temp_dir(),
                     SessionOptions {
                         dht: self.config.public_discovery.then_some(DhtSessionConfig {
-                            bootstrap_addrs: None,
+                            bootstrap_addrs: bootstrap,
                             port: None,
                             persistence: None,
                         }),
                         disable_trackers: !self.config.public_discovery,
                         disable_local_service_discovery: true,
                         persistence: None,
-                        default_storage_factory: Some(factory.boxed()),
+                        default_storage_factory: Some(factory),
                         cancellation_token: Some(cancel.clone()),
                         peer_limit: Some(self.config.peers),
                         concurrent_init_limit: Some(1),
@@ -308,6 +479,9 @@ impl Engine {
                         input,
                         Some(AddTorrentOptions {
                             initial_peers: Some(peers),
+                            progressive_max_inflight_pieces: self
+                                .progressive
+                                .map(|config| config.max_inflight_pieces),
                             peer_limit: Some(self.config.peers),
                             ..Default::default()
                         }),
@@ -320,6 +494,11 @@ impl Engine {
             let files = upstream(handle.with_metadata(|meta| -> Result<Vec<File>> {
                 if meta.torrent_bytes.len() > self.config.metadata_bytes {
                     return Err(Error::Exhausted("torrent metadata"));
+                }
+                if self.config.public_discovery && meta.info.info().private {
+                    return Err(Error::Invalid(
+                        "private torrent cannot use public discovery".into(),
+                    ));
                 }
                 meta.file_infos
                     .iter()
@@ -343,10 +522,14 @@ impl Engine {
         match result {
             Ok((handle, files)) => Ok(Torrent {
                 session,
+                reader_counters: self.reader_counters.clone(),
                 handle,
                 cancel,
                 files,
                 state,
+                progressive_state,
+                progressive: self.progressive,
+                dht_contacts: self.dht_contacts.clone(),
                 _slot: slot,
                 timeout: self.config.timeout,
             }),
@@ -370,10 +553,21 @@ impl Torrent {
             return Err(Error::Invalid("invalid file index".into()));
         }
         let stream = crate::core::bounded(&self.cancel, self.timeout, async {
-            upstream(self.handle.clone().stream(index).await)
+            match self.progressive {
+                Some(config) => upstream(
+                    self.handle
+                        .clone()
+                        .stream_with_read_ahead(index, config.read_ahead_bytes)
+                        .await,
+                ),
+                None => upstream(self.handle.clone().stream(index).await),
+            }
         })
         .await?;
-        Ok(Reader::Seekable(Box::new(stream)))
+        Ok(Reader::Seekable(Box::new(read_metrics::Metered::new(
+            stream,
+            self.reader_counters.clone(),
+        )?)))
     }
     /// Contiguous verified bytes from a file-relative playback position, distinct
     /// from total downloaded bytes. Unknown/initializing state returns zero.
@@ -385,14 +579,64 @@ impl Torrent {
         if position > file.length {
             return Err(Error::Invalid("position exceeds file length".into()));
         }
+        if self.progressive.is_some() {
+            let state = self.progressive_state.lock().map_err(|_| Error::Task)?;
+
+            return match state.as_ref() {
+                Some(data) => {
+                    upstream(data.contiguous(file.offset + position, file.offset + file.length))
+                }
+                None => Ok(0),
+            };
+        }
+
         let state = self.state.lock().map_err(|_| Error::Task)?;
         Ok(state.as_ref().map_or(0, |s| {
             s.contiguous(file.offset + position, file.offset + file.length)
         }))
     }
-    /// Total verified downloaded bytes reported by librqbit, not playable buffer.
+    /// Cumulative verified bytes downloaded during the live session.
+    ///
+    /// Includes repeated downloads of previously evicted pieces.
+    /// Falls back to retained progress when no live state is available.
     pub fn downloaded_bytes(&self) -> u64 {
+        if self.progressive.is_some() {
+            return self.handle.live().map_or_else(
+                || self.handle.stats().progress_bytes,
+                |live| live.get_downloaded_bytes(),
+            );
+        }
+
         self.handle.stats().progress_bytes
+    }
+
+    /// Verified payload currently retained by the torrent.
+    ///
+    /// In progressive mode this value can decrease after eviction.
+    /// It excludes incomplete pieces and does not represent process RSS.
+    pub fn retained_bytes(&self) -> u64 {
+        self.handle.stats().progress_bytes
+    }
+    /// Explicitly checkpoint bootstrap contacts. No infohash, torrent peers or
+    /// credentials enter this snapshot. Store/policy/cancellation errors propagate.
+    pub async fn checkpoint_dht(&self, cancel: &CancellationToken) -> Result<dht::Checkpoint> {
+        self.dht_contacts
+            .as_ref()
+            .ok_or(Error::Unsupported(
+                "DHT contact persistence is not configured",
+            ))?
+            .checkpoint(&self.session, cancel)
+            .await
+    }
+    /// Request backend stop before saving a final contact checkpoint. Storage
+    /// errors propagate; the caller owns this cancellation token separately from
+    /// the cancelled torrent. Ordinary shutdown does not save. librqbit 9.1's stop
+    /// awaits a grace period, not every internal task; this API adds no stronger
+    /// task-join guarantee. Readers/bridges retain their own storage ownership.
+    pub async fn shutdown_preserving_dht(self, cancel: &CancellationToken) -> Result<()> {
+        self.cancel.cancel();
+        self.session.stop().await;
+        self.checkpoint_dht(cancel).await.map(|_| ())
     }
     /// Stop the owned session and release memory once all readers/bridges drop.
     pub async fn shutdown(self) {
@@ -426,3 +670,7 @@ mod tests {
         assert!(safe_path("fixture/movie.webm"));
     }
 }
+
+mod piece_storage;
+
+mod storage_adapter;

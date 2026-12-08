@@ -7,5 +7,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 3 {
         return Err("usage: webrtc-broadcast FILE VIEWER_COUNT".into());
     }
-    broadcast::broadcast(std::path::Path::new(&args[1]), args[2].parse()?).await
+    broadcast::broadcast(
+        streamforge_rs::webrtc::pipeline::Input::Local(std::path::Path::new(&args[1])),
+        args[2].parse()?,
+    )
+    .await
 }

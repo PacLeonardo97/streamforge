@@ -1,17 +1,15 @@
-#[path = "rtp_ports.rs"]
-mod rtp_ports;
-
-use std::{path::Path, sync::Arc};
 use streamforge_rs::{
     CancellationToken,
-    ffmpeg::{Config, Ffmpeg, RtpEncode, RtpTarget},
-    rtp::{Codec, Continuity},
-    webrtc::{Config as PeerConfig, Publisher, Track},
+    ffmpeg::{Config, Ffmpeg, rtp_output::Config as OutputConfig},
+    webrtc::{Config as PeerConfig, Publisher, pipeline},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-pub async fn broadcast(input: &Path, viewers: u64) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn broadcast(
+    input: pipeline::Input<'_>,
+    viewers: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
     streamforge_rs::webrtc::install_ring_crypto_provider()?;
-    let publisher = Arc::new(Publisher::new(PeerConfig::default())?);
+    let publisher = Publisher::new(PeerConfig::default())?;
     if viewers == 0 || viewers > 8 {
         return Err("viewer count must be in 1..=8".into());
     }
@@ -35,42 +33,28 @@ pub async fn broadcast(input: &Path, viewers: u64) -> Result<(), Box<dyn std::er
         }
         publisher.answer(id, serde_json::from_str(&line)?).await?;
     }
-    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await?;
-    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await?;
-    let options = RtpEncode {
-        video: Some(RtpTarget {
-            address: video.local_addr()?,
-            payload_type: 96,
-        }),
-        audio: Some(RtpTarget {
-            address: audio.local_addr()?,
-            payload_type: 111,
-        }),
-        seek: None,
-        duration: None,
-        volume: None,
-        threads: 1,
-        video_bitrate: 500000,
-        realtime: true,
+    let config = pipeline::Config {
+        output: OutputConfig {
+            video_bitrate: 500000,
+            realtime: true,
+            ..OutputConfig::default()
+        },
+        ..pipeline::Config::default()
     };
+
     let cancel = CancellationToken::new();
-    let mut tasks = Vec::new();
-    for (socket, track, codec, step) in [
-        (video, Track::Video, Codec::Vp8, 3000),
-        (audio, Track::Audio, Codec::Opus, 960),
-    ] {
-        let publisher = publisher.clone();
-        let cancel = cancel.clone();
-        tasks.push(tokio::spawn(async move{let mut continuity=Continuity::new(codec,step)?;let mut bytes=[0;1500];loop{let count=tokio::select!{biased;()=cancel.cancelled()=>break,count=socket.recv(&mut bytes)=>count?};continuity.rewrite(&mut bytes[..count])?;publisher.send(track,&bytes[..count]).await?;}Ok::<_,streamforge_rs::Error>(())}));
-    }
-    let result = Ffmpeg::new(Config::default())?
-        .rtp(input, &options, &cancel)
-        .await;
+    let media = Ffmpeg::new(Config::default())?;
+
+    let result = pipeline::run(&media, &publisher, input, &config, &cancel).await;
+
     cancel.cancel();
-    for task in tasks {
-        task.await??;
-    }
-    publisher.shutdown().await?;
-    result?;
+
+    let shutdown = publisher.shutdown().await;
+
+    let stats = result?;
+    shutdown?;
+
+    eprintln!("Pipeline completed: {stats:?}");
+
     Ok(())
 }

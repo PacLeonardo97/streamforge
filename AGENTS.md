@@ -194,3 +194,32 @@ create a public GitHub Release during implementation without explicit approval.
 - Isolate non-PR concurrency groups by workflow run.
 - Share dependency download caches between package validation and publication.
 - Never restore compiled target artifacts in the privileged publishing job.
+
+## Media Infrastructure Ownership
+
+- Streamforge is the single source of truth for generic media infrastructure.
+- The application must consume public Streamforge APIs instead of duplicating their implementation.
+- Generic media capabilities missing from Streamforge must be implemented in Streamforge rather than permanently duplicated in the application.
+- TeamSpeak-specific signaling and business rules must remain in the application.
+- Direct dependencies on underlying media engines require explicit architectural justification.
+- Legacy implementations must be removed after successful migration.
+- Silent fallbacks to replaced implementations are prohibited.
+- Media infrastructure changes must preserve existing behavior and security guarantees.
+- Architectural boundary checks must pass in CI.
+- Publishing a new Streamforge version requires explicit user authorization.
+
+Migration status and temporary capability gaps are tracked in
+the consumer audit in the Soundbar repository.
+Existing gaps are migration debt, not authorization to add parallel implementations.
+
+## Media completion checkpoint — mandatory
+
+During the media infrastructure completion initiative, maintain
+`docs/architecture/completion-roadmap.md` as the versioned execution checkpoint.
+Update affected phase/subphase states immediately after each implementation and
+validation block. Record dependencies, files, acceptance criteria, actual commands
+and results, blockers, architectural decisions, next action, reference commit and
+UTC update time. Use PENDING, IN_PROGRESS, IMPLEMENTED, VALIDATED, BLOCKED or
+NOT_APPLICABLE honestly. Keep a concrete `Next Action` section so interrupted work
+can resume from this document, current code and applicable AGENTS.md instructions.
+Historical test counts are not current validation. Preserve unrelated rules.

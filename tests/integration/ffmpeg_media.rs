@@ -1,7 +1,4 @@
 //! Real FFmpeg integration tests. Missing executables fail rather than skip.
-#[path = "../../examples/support/rtp_ports.rs"]
-mod rtp_ports;
-
 #[path = "../fixtures/media.rs"]
 mod media;
 
@@ -242,14 +239,21 @@ async fn process_limits_missing_binary_timeout_and_cancellation() {
     ));
 }
 
+#[cfg(feature = "rtp")]
 #[tokio::test]
 async fn emits_real_vp8_and_opus_rtp() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.webm");
     media::generate_webm_fixture(&path, true, "0.3").await;
     let api = Ffmpeg::new(Config::default()).unwrap();
-    let (video, _video_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
-    let (audio, _audio_rtcp) = rtp_ports::bind_rtp_pair().await.unwrap();
+    let (video, _video_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+        .await
+        .unwrap()
+        .into_sockets();
+    let (audio, _audio_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+        .await
+        .unwrap()
+        .into_sockets();
     let options = RtpEncode {
         video: Some(RtpTarget {
             address: video.local_addr().unwrap(),
@@ -430,4 +434,667 @@ async fn h264_aac_and_stream_copy_use_real_containers() {
     api.convert(&mp4, &remux, &options, &cancel).await.unwrap();
     let copied = api.probe(&remux, &cancel).await.unwrap();
     assert_eq!(metadata.tracks, copied.tracks);
+}
+
+#[tokio::test]
+async fn continuous_pcm_exceeds_capture_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("continuous.wav");
+
+    let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        stdout_bytes: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let mut output = Vec::new();
+
+    let stats = api
+        .pcm_stream(
+            &input,
+            PcmStreamConfig {
+                chunk_bytes: 3840,
+                ..PcmStreamConfig::default()
+            },
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output, expected);
+    assert_eq!(stats.bytes, 192_000);
+    assert_eq!(stats.frames, 48_000);
+
+    println!("Continuous PCM bytes: {}", stats.bytes);
+}
+
+#[tokio::test]
+async fn continuous_pcm_rejects_invalid_configuration() {
+    let api = Ffmpeg::new(Config::default()).unwrap();
+
+    let mut output = Vec::new();
+
+    for options in [
+        PcmStreamConfig {
+            channels: 0,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            sample_rate: 0,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            chunk_bytes: 3,
+            ..Default::default()
+        },
+        PcmStreamConfig {
+            chunk_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        },
+    ] {
+        let result = api
+            .pcm_stream(
+                std::path::Path::new("not-opened.wav"),
+                options,
+                &mut output,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    }
+
+    assert!(output.is_empty());
+}
+
+#[tokio::test]
+async fn continuous_pcm_cancellation_releases_process_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cancel.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        processes: 1,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let mut output = Vec::new();
+
+    let result = api
+        .pcm_stream(&input, PcmStreamConfig::default(), &mut output, &cancel)
+        .await;
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(output.is_empty());
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut output,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(stats.frames, 48_000);
+}
+
+#[tokio::test]
+async fn continuous_pcm_backpressure_observes_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("backpressure.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 96_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        processes: 1,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+
+    let (mut writer, mut reader) = tokio::io::duplex(64);
+
+    let consumer = async {
+        use tokio::io::AsyncReadExt;
+
+        let mut first = [0u8; 4];
+
+        reader.read_exact(&mut first).await.unwrap();
+
+        // Keep the reader alive without draining the pipe.
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            api.pcm_stream(&input, PcmStreamConfig::default(), &mut writer, &cancel,),
+            consumer,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut tokio::io::sink(),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(stats.frames, 96_000);
+}
+
+#[tokio::test]
+async fn continuous_pcm_backpressure_observes_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("timeout.wav");
+
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config {
+        timeout: Duration::from_millis(300),
+        ..Config::default()
+    })
+    .unwrap();
+
+    let (mut writer, _reader) = tokio::io::duplex(64);
+
+    let result = api
+        .pcm_stream(
+            &input,
+            PcmStreamConfig::default(),
+            &mut writer,
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(Error::Timeout)));
+}
+
+#[cfg(feature = "torrent")]
+#[tokio::test]
+async fn continuous_pcm_reads_owned_bridge() {
+    use std::sync::Arc;
+    use streamforge_rs::torrent::http::{Bridge, LocalFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bridge-continuous.wav");
+
+    let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let bridge = Bridge::start(
+        Arc::new(LocalFile::open(&input).await.unwrap()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let api = Ffmpeg::new(Config {
+        stdout_bytes: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let mut output = Vec::new();
+
+    let stats = api
+        .pcm_stream_bridge(
+            &bridge,
+            PcmStreamConfig::default(),
+            &mut output,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output, expected);
+    assert_eq!(stats.frames, 48_000);
+
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_pcm_progress_outlives_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("long-pcm.wav");
+
+        let expected = media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+        let idle_timeout = Duration::from_millis(500);
+
+        let api = Ffmpeg::new(Config {
+            timeout: idle_timeout,
+            processes: 1,
+            stdout_bytes: 1024,
+            ..Config::default()
+        })
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+        let started = std::time::Instant::now();
+
+        let (result, received) = tokio::join!(
+            async {
+                let result = api
+                    .pcm_stream(&input, PcmStreamConfig::default(), &mut writer, &cancel)
+                    .await;
+
+                drop(writer);
+
+                result
+            },
+            async {
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+
+                loop {
+                    let count = reader.read(&mut buffer).await.unwrap();
+
+                    if count == 0 {
+                        break;
+                    }
+
+                    received.extend_from_slice(&buffer[..count]);
+
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+
+                received
+            }
+        );
+
+        let elapsed = started.elapsed();
+
+        let stats = result.unwrap();
+
+        assert_eq!(received, expected);
+        assert_eq!(stats.bytes, received.len() as u64);
+        assert_eq!(stats.frames, stats.bytes / 4);
+
+        assert!(
+            elapsed > idle_timeout * 2,
+            "active stream must exceed the old total deadline"
+        );
+
+        println!("PCM stream duration: {elapsed:?}");
+        println!("PCM idle timeout: {idle_timeout:?}");
+        println!("Delivered bytes: {}", stats.bytes);
+        println!("Delivered frames: {}", stats.frames);
+
+        // Verify that successful streaming released admission.
+        let mut output = Vec::new();
+
+        let second = api
+            .pcm_stream(&input, PcmStreamConfig::default(), &mut output, &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(second, stats);
+        assert_eq!(output, received);
+
+        println!("Process permit reuse: verified");
+    })
+    .await
+    .expect("continuous PCM regression deadline");
+}
+
+#[cfg(feature = "rtp")]
+#[tokio::test]
+async fn realtime_rtp_progress_outlives_timeout() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("realtime-rtp.webm");
+
+        media::generate_webm_fixture(&path, true, "3").await;
+
+        let idle_timeout = Duration::from_secs(1);
+
+        let api = Ffmpeg::new(Config {
+            timeout: idle_timeout,
+            processes: 1,
+            ..Config::default()
+        })
+        .unwrap();
+
+        let (audio, _audio_rtcp) = streamforge_rs::rtp::transport::SocketPair::bind()
+            .await
+            .unwrap()
+            .into_sockets();
+
+        let options = RtpEncode {
+            video: None,
+            audio: Some(RtpTarget {
+                address: audio.local_addr().unwrap(),
+                payload_type: 111,
+            }),
+            seek: None,
+            duration: None,
+            volume: None,
+            threads: 1,
+            video_bitrate: 100000,
+            realtime: true,
+        };
+
+        let cancel = CancellationToken::new();
+
+        let started = std::time::Instant::now();
+
+        let mut encode = std::pin::pin!(api.rtp(&path, &options, &cancel));
+
+        let mut packets = 0_u64;
+        let mut late_packets = 0_u64;
+        let mut buffer = [0_u8; 1500];
+
+        loop {
+            tokio::select! {
+                result = &mut encode => {
+                    result.unwrap();
+                    break;
+                }
+                result = audio.recv(&mut buffer) => {
+                    let count = result.unwrap();
+
+                    assert!(count > 12);
+                    assert_eq!(buffer[1] & 127, 111);
+
+                    packets += 1;
+
+                    if started.elapsed() > idle_timeout {
+                        late_packets += 1;
+                    }
+                }
+            }
+        }
+
+        let elapsed = started.elapsed();
+
+        assert!(elapsed > idle_timeout * 2);
+        assert!(packets > 50);
+        assert!(late_packets > 20);
+
+        println!("RTP duration: {elapsed:?}");
+        println!("RTP idle timeout: {idle_timeout:?}");
+        println!("Received RTP packets: {packets}");
+        println!("Packets after old deadline: {late_packets}");
+
+        // A completed RTP operation must release process admission.
+        let metadata = api.probe(&path, &cancel).await.unwrap();
+
+        assert!(!metadata.tracks.is_empty());
+
+        println!("Process permit reuse: verified");
+    })
+    .await
+    .expect("realtime RTP regression deadline");
+}
+
+fn hardware_request() -> hardware::Request {
+    hardware::Request {
+        codec: VideoCodec::Vp8,
+        container: Container::Webm,
+        pixel_format: hardware::PixelFormat::Yuv420p,
+        width: 64,
+        height: 48,
+        frame_rate: 10,
+        threads: 1,
+        bit_rate: 100_000,
+        protocol: hardware::Protocol::File,
+    }
+}
+
+#[tokio::test]
+async fn hardware_manager_validates_software_and_bounded_cache() {
+    use hardware::{Backend, Device, Manager, Validation};
+    let manager = Manager::new(
+        Ffmpeg::new(Config::default()).unwrap(),
+        hardware::Config {
+            cache_entries: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let device = Device::automatic(Backend::Software);
+    let request = hardware_request();
+    let first = manager.probe(&device, request, &token).await.unwrap();
+    assert_eq!(first.encode, Validation::Verified);
+    assert_eq!(first.decode, Validation::Verified);
+    manager.probe(&device, request, &token).await.unwrap();
+    assert_eq!(manager.stats().await.hits, 1);
+    manager
+        .probe(
+            &device,
+            hardware::Request {
+                width: 80,
+                ..request
+            },
+            &token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(manager.stats().await.entries, 1);
+    assert_eq!(manager.stats().await.probes, 2);
+    manager.refresh().await;
+    assert_eq!(manager.stats().await.entries, 0);
+    token.cancel();
+    assert!(matches!(
+        manager.probe(&device, request, &token).await,
+        Err(Error::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn hardware_selection_converts_real_media_and_preserves_existing_output() {
+    use hardware::{Backend, Device, Manager};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.webm");
+    let output = dir.path().join("output.webm");
+    media::generate_webm_fixture(&input, true, "0.5").await;
+    let manager =
+        Manager::new(Ffmpeg::new(Config::default()).unwrap(), Default::default()).unwrap();
+    let token = CancellationToken::new();
+    let options = encoder();
+    // D3D11VA has no encoder: its presence must never count as encode proof.
+    let devices = [Device::automatic(Backend::D3d11va)];
+    let result = manager
+        .convert(
+            &input,
+            &output,
+            &options,
+            hardware_request(),
+            hardware::Policy {
+                devices: &devices,
+                allow_software: true,
+            },
+            &token,
+        )
+        .await
+        .unwrap();
+    assert!(result.selection.software_fallback);
+    assert_eq!(
+        result.selection.capability.device.backend,
+        Backend::Software
+    );
+    assert_eq!(result.attempts, 1);
+    let before = tokio::fs::read(&output).await.unwrap();
+    assert!(!before.is_empty());
+    assert!(
+        manager
+            .convert(
+                &input,
+                &output,
+                &options,
+                hardware_request(),
+                hardware::Policy {
+                    devices: &devices,
+                    allow_software: true
+                },
+                &token
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), before);
+    let metadata = Ffmpeg::new(Config::default())
+        .unwrap()
+        .probe(&output, &token)
+        .await
+        .unwrap();
+    let video = metadata.tracks.iter().find(|t| t.kind == "video").unwrap();
+    assert_eq!(video.width, Some(64));
+    assert_eq!(video.height, Some(48));
+}
+
+#[tokio::test]
+async fn native_acceleration_reports_execution_evidence_without_assuming_hardware() {
+    use hardware::{Backend, Device, Manager, Validation};
+    let manager =
+        Manager::new(Ffmpeg::new(Config::default()).unwrap(), Default::default()).unwrap();
+    let mut candidates = vec![
+        Backend::VideoToolbox,
+        Backend::Nvidia,
+        Backend::Qsv,
+        Backend::Vaapi,
+        Backend::V4l2M2m,
+        Backend::D3d11va,
+        Backend::Dxva2,
+    ];
+    let token = CancellationToken::new();
+    for backend in candidates.drain(..) {
+        let request = hardware::Request {
+            codec: VideoCodec::H264,
+            container: Container::Matroska,
+            pixel_format: if backend == Backend::Vaapi {
+                hardware::PixelFormat::Nv12
+            } else {
+                hardware::PixelFormat::Yuv420p
+            },
+            ..hardware_request()
+        };
+        let capability = manager
+            .probe(&Device::automatic(backend), request, &token)
+            .await
+            .unwrap();
+        eprintln!("native probe {backend:?}: {capability:?}");
+        if capability.encode == Validation::Verified {
+            assert!(capability.system_supported);
+            assert!(capability.encoder_advertised);
+        }
+        if capability.decode == Validation::Verified {
+            assert!(capability.system_supported);
+            assert!(capability.decoder_advertised);
+        }
+        if !capability.system_supported {
+            assert_ne!(capability.encode, Validation::Verified);
+            assert_ne!(capability.decode, Validation::Verified);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn unavailable_encoder_retries_once_and_invalid_input_never_converts() {
+    use hardware::{Backend, Device, Manager, Policy};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.webm");
+    media::generate_webm_fixture(&input, true, "0.3").await;
+    let (backend, encoder_name, accelerator, diagnostic) = if cfg!(target_os = "macos") {
+        (
+            Backend::VideoToolbox,
+            "h264_videotoolbox",
+            "videotoolbox",
+            "Cannot create compression session",
+        )
+    } else {
+        (
+            Backend::Nvidia,
+            "h264_nvenc",
+            "cuda",
+            "No NVENC capable devices found",
+        )
+    };
+    let executable = dir.path().join("simulated-encoder");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n *-encoders*) printf ' V..... {encoder_name} encoder\\n V..... libx264 encoder\\n'; exit 0;;\n *-decoders*) exit 0;;\n *-hwaccels*) printf '{accelerator}\\n'; exit 0;;\n *'null -'*) printf 'frame=2\\nprogress=end\\n'; exit 0;;\nesac\ncase \"$*\" in\n *{encoder_name}*) printf '{encoder_name}: {diagnostic}\\n' >&2; exit 1;;\nesac\nfor destination do :; done\nprintf 'owned conversion' > \"$destination\"\n"
+    );
+    tokio::fs::write(&executable, script).await.unwrap();
+    tokio::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let manager = Manager::new(
+        Ffmpeg::new(Config {
+            ffmpeg: executable,
+            ..Default::default()
+        })
+        .unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let devices = [Device::automatic(backend)];
+    let policy = Policy {
+        devices: &devices,
+        allow_software: true,
+    };
+    let request = hardware::Request {
+        codec: VideoCodec::H264,
+        container: Container::Matroska,
+        ..hardware_request()
+    };
+    let options = Encode {
+        video: VideoCodec::H264,
+        container: Container::Matroska,
+        ..encoder()
+    };
+    let token = CancellationToken::new();
+    let output = dir.path().join("output.mkv");
+    let conversion = manager
+        .convert(&input, &output, &options, request, policy, &token)
+        .await
+        .unwrap();
+    assert_eq!(conversion.attempts, 2);
+    assert!(conversion.selection.software_fallback);
+    assert_eq!(
+        conversion.selection.capability.device.backend,
+        Backend::Software
+    );
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), b"owned conversion");
+    let invalid = dir.path().join("invalid.webm");
+    tokio::fs::write(&invalid, b"invalid media").await.unwrap();
+    let rejected = dir.path().join("rejected.mkv");
+    assert!(
+        manager
+            .convert(&invalid, &rejected, &options, request, policy, &token)
+            .await
+            .is_err()
+    );
+    assert!(!tokio::fs::try_exists(&rejected).await.unwrap());
 }

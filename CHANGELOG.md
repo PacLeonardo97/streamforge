@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-08
+
+- Switch the `torrent` backend dependency to published `streamforge-librqbit = "=9.1.0"`
+  (which depends on `streamforge-librqbit-utp = "=0.7.0"` with `ringbuf >= 0.5.2`),
+  removing all root `[patch.crates-io]` overrides and making `streamforge-rs`
+  self-contained for registry consumers without manual patches.
+- Add bounded raw Opus to PCM decoder and typed raw PCM conversion in `ffmpeg`.
+- Drop the torrent HTTP bridge listener immediately on shutdown cancellation.
+- Require patched serde_json1.0.157 and align the separate fuzz backend graph;
+  retain maintenance and license-policy findings without exceptions.
+- Correct UDP release tests to distinguish owned-handle cleanup from global port
+  reservation, and handle bounded advisory peer-unreachable DHT fixture events.
+- Add bounded raw RTCP Sender Report parsing and explicit sender-clock mapping,
+  wrap/freshness validation and measured report-baseline drift.
+- Add opt-in bounded raw RTP receive reordering with explicit gap expiry, retention
+  statistics, half-cycle handling and cancellation cleanup.
+- Add the permanent completion checkpoint and review-only backend candidate
+  preparation with provenance, preserved licenses and independent verification.
+
+- Add explicit bounded DHT bootstrap-contact checkpoints with memory/file stores,
+  version/corruption validation and atomic owned-file publication; preserve public
+  discovery consent and document remaining transport/privacy boundaries.
+- Expose bounded attributed RTCP feedback and an explicitly connected shared-video
+  adaptation policy with controlled keyframe/bitrate encoder replacement; add the
+  `local-adaptive-webrtc` signaling example.
+- Add component-scoped FFmpeg, torrent, RTP and WebRTC resource snapshots that
+  distinguish logical admission and local ownership from OS resource liveness or
+  remote delivery, including unconfirmed reaping after abandoned operations.
+
+- Add configuration-specific hardware evidence, bounded runtime probes/cache and
+  controlled encoder selection while preserving atomic conversion output ownership.
+- Add persistent-session delivery checkpoints and serialized WebRTC playback controls
+  with explicit resume semantics, bounded replacement admission and joined shutdown.
+- Add bounded incremental Ogg/Opus framing, presentation timing and supervised live
+  Opus output to bounded consumer queues.
+- Record the reproduced vendor-dependent archive verification blocker; publication
+  remains blocked until indispensable engine/UTP changes have a registry strategy.
+
 - Add JPEG thumbnails, owned-bridge probing and configurable WebRTC media ordering
   and stream IDs for local consumer integration; preserve reusable peer cleanup.
 - Move bounded media pipe buffers off async future state and retain a dedicated

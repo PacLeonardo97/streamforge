@@ -1,5 +1,9 @@
 //! Generic VP8/Opus publisher. Consumers transport SDP and ICE themselves.
 //! No global TLS provider is installed. Peers, queues and feedback are bounded.
+/// Bounded receiver-feedback decisions for explicitly enabled encoder adaptation.
+pub mod adaptation;
+/// Bounded authenticated receiver-feedback observations.
+pub mod feedback;
 use crate::core::{CancellationToken, Error, Result};
 use bytes::Bytes;
 use rtc::{
@@ -8,19 +12,26 @@ use rtc::{
     rtp_transceiver::{
         RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
         rtp_sender::{
-            RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-            RtpCodecKind,
+            RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+            RTCRtpEncodingParameters, RtpCodecKind,
         },
     },
     shared::marshal::Unmarshal,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc},
     task::JoinHandle,
 };
 use webrtc_backend::{
-    media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
+    media_stream::track_local::{TrackLocal, TrackLocalEvent, static_rtp::TrackLocalStaticRTP},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
@@ -101,7 +112,7 @@ impl Default for Config {
     }
 }
 /// Media track carried by an RTP packet.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Track {
     /// VP8 at 90 kHz.
     Video,
@@ -110,6 +121,7 @@ pub enum Track {
 }
 struct Peer {
     pc: Arc<dyn PeerConnection>,
+    connected: tokio::sync::watch::Receiver<bool>,
     tx: mpsc::Sender<(Track, Bytes)>,
     cancel: CancellationToken,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -120,13 +132,92 @@ impl Drop for Peer {
         self.cancel.cancel();
     }
 }
+/// Owner-local observations, not an OS socket census or receiver-rendering proof.
+/// Fields are observational while workers concurrently advance their counters.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceSnapshot {
+    /// Configured viewer admission ceiling.
+    pub configured_viewer_limit: usize,
+    /// Listed peers, including pending offers and cancelled entries not yet removed.
+    pub admitted_viewers: usize,
+    /// Listed peers whose latest backend state event reported Connected.
+    pub observed_connected_viewers: usize,
+    /// Listed peer tokens already cancelled.
+    pub cancelled_viewers: usize,
+    /// Permits held during setup, listed lifetime and removal cleanup.
+    pub admitted_viewer_permits: usize,
+    /// Occupied slots across listed peers' outbound queues, not network delivery.
+    pub occupied_outbound_slots: usize,
+    /// Configured outbound slots for each viewer.
+    pub outbound_slots_per_viewer: usize,
+    /// Retained worker handles associated with listed peers; excludes removal in progress.
+    pub listed_worker_handles: usize,
+    /// Listed worker handles not yet finished, not backend threads/tasks.
+    pub unfinished_listed_workers: usize,
+    /// Successful per-viewer RTP queue admissions, including repeats.
+    pub queued_rtp_deliveries: u64,
+    /// Raw RTP bytes admitted across viewer queues, not emitted network bytes.
+    pub queued_rtp_bytes: u64,
+    /// Viewers disconnected after an observed full outbound queue.
+    pub queue_full_disconnects: u64,
+    /// Queue items consumed while the latest connection state was not Connected.
+    pub unconnected_queue_drops: u64,
+    /// Queued RTP items rejected by the backend packet parser.
+    pub malformed_queue_drops: u64,
+    /// Backend write errors/deadlines; not measured network packet loss.
+    pub native_write_failures: u64,
+    /// Backend write deadlines that expired.
+    pub native_write_timeouts: u64,
+    /// Authenticated RTCP observations classified for an exact viewer track.
+    pub classified_feedback_events: u64,
+    /// Bounded feedback items currently retained for subscribers.
+    pub retained_feedback_events: usize,
+    /// Current feedback subscriptions; slow observers receive explicit Lagged errors.
+    pub feedback_subscribers: usize,
+}
+#[derive(Default)]
+struct Counters {
+    queued: AtomicU64,
+    bytes: AtomicU64,
+    full: AtomicU64,
+    unconnected: AtomicU64,
+    malformed: AtomicU64,
+    write_failures: AtomicU64,
+    write_timeouts: AtomicU64,
+    feedback: AtomicU64,
+}
+fn add_counter(counter: &AtomicU64, amount: u64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(amount))
+    });
+}
 /// Publisher owns all admitted peer connections. Call shutdown to close sockets
 /// and join feedback/writer tasks. Full queues disconnect slow viewers.
 pub struct Publisher {
     config: Config,
     permits: Arc<Semaphore>,
     peers: Mutex<HashMap<u64, Arc<Peer>>>,
+    feedback: broadcast::Sender<feedback::FeedbackEvent>,
+    counters: Arc<Counters>,
     cancel: CancellationToken,
+}
+fn video_feedback(video: bool) -> Vec<RTCPFeedback> {
+    if video {
+        [
+            ("nack", ""),
+            ("nack", "pli"),
+            ("ccm", "fir"),
+            ("goog-remb", ""),
+        ]
+        .into_iter()
+        .map(|(typ, parameter)| RTCPFeedback {
+            typ: typ.into(),
+            parameter: parameter.into(),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    }
 }
 fn upstream<T>(result: webrtc_backend::error::Result<T>) -> Result<T> {
     result.map_err(|_| Error::Provider("WebRTC operation failed".into()))
@@ -172,12 +263,75 @@ impl Publisher {
                 }
             }
         }
+        let feedback_capacity = config.queue_packets.min(4096).next_power_of_two();
+        let (feedback, _) = broadcast::channel(feedback_capacity);
         Ok(Self {
+            counters: Arc::new(Counters::default()),
+            feedback,
             permits: Arc::new(Semaphore::new(config.viewers)),
             config,
             peers: Mutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
         })
+    }
+    /// Inspect bounded owned resources, including after shutdown. Snapshot
+    /// acquisition has the configured operation deadline; no task history or labels
+    /// are allocated. RSS, OS sockets, actual transport bytes and remote rendering
+    /// require separate observations and are not inferred from these counters.
+    pub async fn resources(&self) -> Result<ResourceSnapshot> {
+        tokio::time::timeout(self.config.timeout, async {
+            let peers = self.peers.lock().await;
+            let mut connected = 0;
+            let mut cancelled = 0;
+            let mut occupied = 0usize;
+            let mut workers = 0usize;
+            let mut unfinished = 0usize;
+            for peer in peers.values() {
+                connected += usize::from(*peer.connected.borrow());
+                cancelled += usize::from(peer.cancel.is_cancelled());
+                occupied = occupied
+                    .saturating_add(peer.tx.max_capacity().saturating_sub(peer.tx.capacity()));
+                let tasks = peer.tasks.lock().await;
+                workers = workers.saturating_add(tasks.len());
+                unfinished = unfinished
+                    .saturating_add(tasks.iter().filter(|task| !task.is_finished()).count());
+            }
+            let c = &self.counters;
+            ResourceSnapshot {
+                configured_viewer_limit: self.config.viewers,
+                admitted_viewers: peers.len(),
+                observed_connected_viewers: connected,
+                cancelled_viewers: cancelled,
+                admitted_viewer_permits: self
+                    .config
+                    .viewers
+                    .saturating_sub(self.permits.available_permits()),
+                occupied_outbound_slots: occupied,
+                outbound_slots_per_viewer: self.config.queue_packets,
+                listed_worker_handles: workers,
+                unfinished_listed_workers: unfinished,
+                queued_rtp_deliveries: c.queued.load(Ordering::Relaxed),
+                queued_rtp_bytes: c.bytes.load(Ordering::Relaxed),
+                queue_full_disconnects: c.full.load(Ordering::Relaxed),
+                unconnected_queue_drops: c.unconnected.load(Ordering::Relaxed),
+                malformed_queue_drops: c.malformed.load(Ordering::Relaxed),
+                native_write_failures: c.write_failures.load(Ordering::Relaxed),
+                native_write_timeouts: c.write_timeouts.load(Ordering::Relaxed),
+                classified_feedback_events: c.feedback.load(Ordering::Relaxed),
+                retained_feedback_events: self.feedback.len(),
+                feedback_subscribers: self.feedback.receiver_count(),
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)
+    }
+    /// Subscribe to bounded, authenticated receiver RTCP observations. The queue
+    /// holds up to 4096 events (queue_packets rounded up to a power of two, capped
+    /// at 4096). Lag is explicit via RecvError::Lagged. Events retain only bounded
+    /// scalar data, with no additional viewer map. Feedback
+    /// is a receiver request/report, not encoder action or confirmed rendering.
+    pub fn subscribe_feedback(&self) -> broadcast::Receiver<feedback::FeedbackEvent> {
+        self.feedback.subscribe()
     }
     /// Create an SDP offer with fully gathered ICE candidates. Errors close the
     /// partial peer; duplicate viewer IDs are rejected. Pending offers consume slots.
@@ -222,7 +376,7 @@ impl Publisher {
                         } else {
                             String::new()
                         },
-                        rtcp_feedback: vec![],
+                        rtcp_feedback: video_feedback(channels == 0),
                     },
                     payload_type: pt,
                 },
@@ -230,6 +384,11 @@ impl Publisher {
             ))?;
         }
         let cancel = self.cancel.child_token();
+        let registry = feedback::registry(
+            &mut media,
+            self.config.queue_packets.min(4096),
+            cancel.clone(),
+        )?;
         let (gathered_tx, mut gathered) = tokio::sync::watch::channel(false);
         let (connected_tx, connected) = tokio::sync::watch::channel(false);
         let config = RTCConfigurationBuilder::new()
@@ -249,6 +408,7 @@ impl Publisher {
             PeerConnectionBuilder::new()
                 .with_configuration(config)
                 .with_media_engine(media)
+                .with_interceptor_registry(registry)
                 .with_handler(Arc::new(Events {
                     gathered: gathered_tx,
                     connected: connected_tx,
@@ -294,7 +454,7 @@ impl Publisher {
                             } else {
                                 String::new()
                             },
-                            rtcp_feedback: vec![],
+                            rtcp_feedback: video_feedback(channels == 0),
                         },
                         ..Default::default()
                     }],
@@ -336,6 +496,8 @@ impl Publisher {
         let timeout = self.config.timeout;
         let worker_pc = pc.clone();
         let audio_first = self.config.audio_first;
+        let peer_connected = connected.clone();
+        let counters = self.counters.clone();
         let feedback_tracks = tracks.clone();
         let mut tasks = vec![tokio::spawn(async move {
             loop {
@@ -349,34 +511,60 @@ impl Publisher {
                     Track::Audio => usize::from(!audio_first),
                 };
                 if !*connected.borrow() {
+                    add_counter(&counters.unconnected, 1);
                     continue;
                 }
                 let mut data = bytes;
                 let Ok(mut packet) = Packet::unmarshal(&mut data) else {
+                    add_counter(&counters.malformed, 1);
                     continue;
                 };
                 packet.header.ssrc = tracks[index].1;
                 let result = tokio::select! {biased;()=worker_cancel.cancelled()=>break,r=tokio::time::timeout(timeout,tracks[index].0.write_rtp(packet))=>r};
                 if !matches!(result, Ok(Ok(_))) {
+                    add_counter(&counters.write_failures, 1);
+                    if result.is_err() {
+                        add_counter(&counters.write_timeouts, 1);
+                    }
                     worker_cancel.cancel();
                     break;
                 }
             }
             let _ = worker_pc.close().await;
         })];
-        for (track, _) in feedback_tracks {
+        for (index, (track, ssrc)) in feedback_tracks.into_iter().enumerate() {
             let token = cancel.clone();
+            let events = self.feedback.clone();
+            let counters = self.counters.clone();
+            let kind = if (index == 0) == audio_first {
+                Track::Audio
+            } else {
+                Track::Video
+            };
             tasks.push(tokio::spawn(async move {
                 loop {
-                    tokio::select! { biased; () = token.cancelled() => break, event = track.poll() => {
-                        if event.is_none() { tokio::time::sleep(Duration::from_millis(20)).await; }
-                    }}
+                    let event = tokio::select! { biased; () = token.cancelled() => break, event = track.poll() => event };
+                    match event {
+                        Some(TrackLocalEvent::OnRtcpPacket(packets)) => {
+                            for packet in packets {
+                                if let Some(feedback) = feedback::classify_for(packet.as_ref(), ssrc) {
+                                    add_counter(&counters.feedback,1);
+                                    // No listeners is normal; lagging listeners observe
+                                    // an explicit bounded-channel loss indication.
+                                    let _ = events.send(feedback::FeedbackEvent {viewer_id:id, track:kind, kind:feedback});
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
                 }
             }));
         }
         peers.insert(
             id,
             Arc::new(Peer {
+                connected: peer_connected,
                 pc,
                 tx,
                 cancel,
@@ -451,10 +639,21 @@ impl Publisher {
         {
             let peers = self.peers.lock().await;
             for (id, peer) in peers.iter() {
-                if peer.cancel.is_cancelled() || peer.tx.try_send((track, data.clone())).is_err() {
+                if peer.cancel.is_cancelled() {
                     dead.push(*id);
-                } else {
-                    count += 1;
+                    continue;
+                }
+                match peer.tx.try_send((track, data.clone())) {
+                    Ok(()) => {
+                        count += 1;
+                        add_counter(&self.counters.queued, 1);
+                        add_counter(&self.counters.bytes, packet.len() as u64);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        add_counter(&self.counters.full, 1);
+                        dead.push(*id);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => dead.push(*id),
                 }
             }
         }
@@ -516,3 +715,11 @@ pub fn install_ring_crypto_provider() -> Result<()> {
         .install_default()
         .map_err(|_| Error::Invalid("a process TLS crypto provider was already selected".into()))
 }
+
+/// Supervised FFmpeg-to-WebRTC media delivery.
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+pub mod pipeline;
+
+/// Serialized playback controls over persistent RTP/WebRTC sessions.
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+pub mod playback;

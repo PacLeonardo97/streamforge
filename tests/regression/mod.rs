@@ -42,3 +42,43 @@ mod regression_20261205_011100_allow_owner_release_approval;
 
 #[path = "20261205_022946_requireExactReleaseCommit.rs"]
 mod regression_20261205_022946_require_exact_release_commit;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_043539_preserveMagnetMetadata.rs"]
+mod regression_20261205_043539_preserve_magnet_metadata;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_044330_boundProgressivePieceCache.rs"]
+mod regression_20261205_044330_bound_progressive_piece_cache;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_044508_readProgressiveTorrentRanges.rs"]
+mod regression_20261205_044508_read_progressive_torrent_ranges;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_145414_joinRangeBridgeCleanup.rs"]
+mod regression_20261205_145414_join_range_bridge_cleanup;
+
+#[cfg(feature = "torrent")]
+#[path = "20261205_151314_rejectPrivatePublicDiscovery.rs"]
+mod regression_20261205_151314_reject_private_public_discovery;
+
+#[cfg(feature = "rtp")]
+#[path = "20261207_120632_distinguishReleasedUdpPortsFromReallocation.rs"]
+mod regression_20261207_120632_distinguish_released_udp_ports_from_reallocation;
+
+#[cfg(feature = "ffmpeg")]
+#[path = "20261207_120703_rejectJsonRawMarkerRecursion.rs"]
+mod regression_20261207_120703_reject_json_raw_marker_recursion;
+
+#[cfg(feature = "torrent")]
+#[path = "20261207_120816_surviveDhtPeerUnreachable.rs"]
+mod regression_20261207_120816_survive_dht_peer_unreachable;
+
+#[cfg(feature = "torrent")]
+#[path = "20261208_152400_preserveCanonicalBtihPrefix.rs"]
+mod regression_20261208_152400_preserve_canonical_btih_prefix;
+
+#[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+#[path = "20261208_153724_finishFiniteRtpReader.rs"]
+mod regression_20261208_153724_finish_finite_rtp_reader;
