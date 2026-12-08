@@ -298,10 +298,10 @@ consumer receive/playback conflicts in Soundbar's STREAMFORGE_AUDIO_CONTRACTS.md
 
 | ID | State | Contract / acceptance | Files / dependency / next action |
 | --- | --- | --- | --- |
-| D.3.A1 | IMPLEMENTED | File/bridge PCM decode and mono16k output with bounded sink/cancellation | Existing ffmpeg module; document write-boundary semantics and reuse |
-| D.3.A2 | PENDING | Persistent bounded raw Opus packet decode; independent stream state, loss/reset and sample semantics | Library generic audio API absent; design/validate codec dependency before admission |
-| D.3.A3 | PENDING | Typed raw-PCM input conversion/resampling and Opus encoding | Library API absent; require input format/rate/channels, no silent autodetection claim |
-| G.8.A1 | IMPLEMENTED | Worktree/transport ownership separation and contract documentation | No other worktree access; preserve single TeamSpeak UDP receive owner and bounded audio tap |
+| D.3.A1 | VALIDATED | File/bridge PCM decode and mono16k output with bounded sink/cancellation | Existing ffmpeg module; document write-boundary semantics and reuse |
+| D.3.A2 | VALIDATED | Persistent bounded raw Opus packet decode (`ffmpeg::opus_decode::OpusPacketDecoder`); independent stream state, loss/reset and 16 kHz mono PCM semantics | Implemented with zero new dependencies; unit + real Opus round-trip tests pass |
+| D.3.A3 | VALIDATED | Typed raw-PCM input conversion/resampling and Opus encoding (`ffmpeg::pcm_convert`) | Explicit `RawPcmInputConfig` contract; unit + real 48 kHz->16 kHz resample + Opus encode tests pass |
+| G.8.A1 | VALIDATED | Worktree/transport ownership separation and bounded TeamSpeak `PT_VOICE` receive tap | Single UDP receive owner preserved; bounded `mpsc::Sender` (`try_send`) never blocks ACKs |
 
 Tests for this documentation block: source/API inventory and git diff check.
 No raw decoder/resampler implementation or inbound TeamSpeak event is claimed.

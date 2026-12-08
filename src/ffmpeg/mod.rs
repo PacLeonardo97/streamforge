@@ -473,6 +473,64 @@ impl Ffmpeg {
             stdout: output.stdout,
         })
     }
+    pub(super) async fn run_piped_bytes(
+        &self,
+        args: &[OsString],
+        input: &[u8],
+        max_stdout: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let _permit = self.process_permit(cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut child = Command::new(self.config.ffmpeg.as_os_str())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map(|child| self.track_child(child))?;
+        let mut stdin = child.stdin.take().ok_or(Error::Task)?;
+        let stdout = child.stdout.take().ok_or(Error::Task)?;
+        let stderr = child.stderr.take().ok_or(Error::Task)?;
+        let operation = async {
+            let write_fut = async {
+                stdin.write_all(input).await.map_err(Error::Io)?;
+                stdin.shutdown().await.map_err(Error::Io)?;
+                drop(stdin);
+                Ok::<(), Error>(())
+            };
+            let ((), stdout_bytes, _stderr_bytes, status) = tokio::try_join!(
+                write_fut,
+                capture(stdout, max_stdout),
+                capture(stderr, self.config.stderr_bytes),
+                async { child.wait().await.map_err(Error::Io) }
+            )?;
+            if !status.success() {
+                return Err(Error::Provider(format!(
+                    "media subprocess exited with {status}"
+                )));
+            }
+            Ok(stdout_bytes)
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            res = tokio::time::timeout(self.config.timeout, operation) => {
+                res.map_err(|_| Error::Timeout)?
+            }
+        };
+        reap_failed_child(&mut child, &result).await?;
+        let unsuccessful = result.is_err();
+        child.finish(&result, unsuccessful);
+        result
+    }
     async fn run_admitted_detailed(
         &self,
         program: &OsStr,
@@ -1725,8 +1783,14 @@ pub mod hardware;
 /// Bounded incremental Ogg/Opus framing and presentation timing.
 pub mod ogg_opus;
 
+/// Bounded raw Opus packet decoding to target-rate signed 16-bit PCM.
+pub mod opus_decode;
+
 /// Controlled live Opus encoding and bounded compressed-packet delivery.
 pub mod opus_stream;
+
+/// Explicit typed raw PCM conversion, resampling and Opus encoding.
+pub mod pcm_convert;
 
 #[cfg(all(test, unix))]
 mod resource_tests {
