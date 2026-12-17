@@ -1679,6 +1679,10 @@ impl Drop for StagedOutput {
 #[cfg(feature = "rtp")]
 pub mod rtp_output;
 
+/// Supervised mixed VP8-RTP + live-gain PCM-to-Opus-RTP sessions.
+#[cfg(feature = "rtp")]
+pub mod mixed_av;
+
 #[cfg(test)]
 mod rtp_progress_tests {
     use super::*;

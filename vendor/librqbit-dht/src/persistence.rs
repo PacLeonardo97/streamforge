@@ -109,7 +109,15 @@ impl PersistentDht {
         cancellation_token: Option<CancellationToken>,
         bind_device: Option<&'a BindDevice>,
     ) -> BoxFuture<'a, anyhow::Result<Dht>> {
-        Self::create_with_policy(persistence_config, port, ipv4_only, bootstrap_addrs, cancellation_token, bind_device, None)
+        Self::create_with_policy(
+            persistence_config,
+            port,
+            ipv4_only,
+            bootstrap_addrs,
+            cancellation_token,
+            bind_device,
+            None,
+        )
     }
 
     pub fn create_with_policy<'a>(
@@ -119,7 +127,9 @@ impl PersistentDht {
         bootstrap_addrs: Option<Vec<String>>,
         cancellation_token: Option<CancellationToken>,
         bind_device: Option<&'a BindDevice>,
-        network_policy: Option<std::sync::Arc<librqbit_core::network_policy::NetworkPolicy>>,
+        network_policy: Option<
+            std::sync::Arc<streamforge_librqbit_core::network_policy::NetworkPolicy>,
+        >,
     ) -> BoxFuture<'a, anyhow::Result<Dht>> {
         async move {
             let config_filename = match persistence_config.config_filename {

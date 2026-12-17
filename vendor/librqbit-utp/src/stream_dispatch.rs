@@ -298,7 +298,10 @@ macro_rules! send_data {
             on_packet_sent!($self, $header);
 
             #[cfg(feature = "per-connection-metrics")]
-            $self.metrics.sent_bytes.increment((hlen + $segment_iter_item.payload_size()) as u64);
+            $self
+                .metrics
+                .sent_bytes
+                .increment((hlen + $segment_iter_item.payload_size()) as u64);
 
             if $segment_iter_item.seq_nr() > $self.last_sent_seq_nr {
                 $self.last_sent_seq_nr = $segment_iter_item.seq_nr();

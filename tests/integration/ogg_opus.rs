@@ -394,3 +394,122 @@ fn deterministic_packet_duration_mutation_smoke() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_gain_opus_stream_delivers_packets_and_reaps_children_on_cancel() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use streamforge_rs::ffmpeg::{
+        Config as MediaConfig, Ffmpeg,
+        opus_stream::{Config as OpusConfig, FrameDuration},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    // Generate 0.6s 48 kHz stereo PCM WAV fixture via real FFmpeg.
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.6",
+            "-ac",
+            "2",
+            "-y",
+        ])
+        .arg(&wav)
+        .status()
+        .await
+        .expect("ffmpeg required");
+    assert!(status.success());
+
+    let api = Ffmpeg::new(MediaConfig {
+        timeout: Duration::from_secs(10),
+        processes: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gain_bits = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+    let gain_reader = Arc::clone(&gain_bits);
+    let gain_fn = Arc::new(move || f32::from_bits(gain_reader.load(Ordering::Relaxed)));
+
+    let token = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let enc_task = tokio::spawn({
+        let api = api.clone();
+        let wav = wav.clone();
+        let token = token.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                gain_fn,
+                &tx,
+                &token,
+            )
+            .await
+        }
+    });
+
+    let mut received = 0usize;
+    while let Some(pkt) = rx.recv().await {
+        assert!(!pkt.data.is_empty());
+        received += 1;
+        if received == 5 {
+            gain_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+    let stats = enc_task.await.unwrap().unwrap();
+    assert!(received >= 20, "expected >= 20 20ms frames, got {received}");
+    assert_eq!(stats.packets, received as u64);
+    assert_eq!(api.resources().owned_child_handles, 0);
+
+    // Verify cancellation mid-stream cleanly stops and reaps both FFmpeg children.
+    let cancel = CancellationToken::new();
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+    let cancel_task = tokio::spawn({
+        let api = api.clone();
+        let cancel = cancel.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                Arc::new(|| 1.0),
+                &tx2,
+                &cancel,
+            )
+            .await
+        }
+    });
+    assert!(rx2.recv().await.is_some());
+    cancel.cancel();
+    drop(rx2);
+    let res = tokio::time::timeout(Duration::from_secs(5), cancel_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        res,
+        Err(Error::Cancelled) | Err(Error::Provider(_))
+    ));
+    assert_eq!(api.resources().owned_child_handles, 0);
+}

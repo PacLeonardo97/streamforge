@@ -1,4 +1,3 @@
-use librqbit_core::network_policy::{NetworkPolicy, Traffic};
 use std::{
     cmp::Reverse,
     net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -10,6 +9,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+use streamforge_librqbit_core::network_policy::{NetworkPolicy, Traffic};
 
 use crate::{
     Error, INACTIVITY_TIMEOUT, REQUERY_INTERVAL, RESPONSE_TIMEOUT,
@@ -997,10 +997,16 @@ impl DhtWorker {
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = if let Some(policy)=&self.network_policy {
-            policy.resolve_endpoint(hostname,Traffic::Dht,self.dht.cancellation_token()).await.map_err(Error::Send)?
+        let addrs = if let Some(policy) = &self.network_policy {
+            policy
+                .resolve_endpoint(hostname, Traffic::Dht, self.dht.cancellation_token())
+                .await
+                .map_err(Error::Send)?
         } else {
-            tokio::net::lookup_host(hostname).await.map_err(|err|Error::lookup(hostname,err))?.collect::<Vec<_>>()
+            tokio::net::lookup_host(hostname)
+                .await
+                .map_err(|err| Error::lookup(hostname, err))?
+                .collect::<Vec<_>>()
         };
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
@@ -1190,9 +1196,11 @@ impl DhtWorker {
                     message.kind,
                 )
                 .unwrap();
-                if let Some(policy)=&self.network_policy {
-                    if let Err(error)=policy.authorize(addr,Traffic::Dht) {
-                        if let Some(tid)=our_tid { self.on_send_error(tid,addr,Error::Send(error)); }
+                if let Some(policy) = &self.network_policy {
+                    if let Err(error) = policy.authorize(addr, Traffic::Dht) {
+                        if let Some(tid) = our_tid {
+                            self.on_send_error(tid, addr, Error::Send(error));
+                        }
                         continue;
                     }
                 }
@@ -1216,7 +1224,13 @@ impl DhtWorker {
                     }
                     Err(e) => return Err(Error::Recv(e)),
                 };
-                if self.network_policy.as_ref().is_some_and(|policy|policy.authorize(addr,Traffic::Dht).is_err()) { continue; }
+                if self
+                    .network_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.authorize(addr, Traffic::Dht).is_err())
+                {
+                    continue;
+                }
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
                     Ok(msg) => match output_tx.send((msg, addr)).await {
                         Ok(_) => {}
@@ -1374,7 +1388,11 @@ impl DhtState {
                 {
                     let state = state.clone();
                     async move {
-                        let worker = DhtWorker { socket, dht: state, network_policy: config.network_policy };
+                        let worker = DhtWorker {
+                            socket,
+                            dht: state,
+                            network_policy: config.network_policy,
+                        };
                         worker.start(in_rx, &bootstrap_addrs).await
                     }
                 },

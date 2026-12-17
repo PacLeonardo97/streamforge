@@ -11,19 +11,19 @@
 
 [package]
 edition = "2024"
-name = "librqbit-dht"
-version = "9.1.0"
+name = "streamforge-librqbit-dht"
+version = "9.1.1"
 build = false
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "DHT implementation, used in rqbit torrent client."
-documentation = "https://docs.rs/librqbit-dht"
+description = "DHT implementation with destination policy hooks, used by streamforge-librqbit."
+documentation = "https://docs.rs/streamforge-librqbit-dht"
 readme = "README.md"
 license = "Apache-2.0"
-repository = "https://github.com/ikatson/rqbit"
+repository = "https://github.com/PacLeonardo97/streamforge"
 resolver = "2"
 
 [lib]
@@ -77,6 +77,10 @@ version = "1.1"
 [dependencies.librqbit-core]
 version = "9.1.0"
 default-features = false
+
+[dependencies.streamforge-librqbit-core]
+version = "=9.1.1"
+path = "../librqbit-core"
 
 [dependencies.librqbit-dualstack-sockets]
 version = "0.7"

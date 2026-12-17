@@ -1,4 +1,3 @@
-use librqbit_core::network_policy::NetworkPolicy;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -11,6 +10,7 @@ use std::{
     },
     time::Duration,
 };
+use streamforge_librqbit_core::network_policy::NetworkPolicy;
 
 use crate::{
     ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared,
@@ -951,8 +951,8 @@ impl Session {
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         if let Some(network) = &self.tracker_network {
             let traffic = match kind {
-                ConnectionKind::Tcp => librqbit_core::network_policy::Traffic::PeerTcp,
-                ConnectionKind::Utp => librqbit_core::network_policy::Traffic::PeerUtp,
+                ConnectionKind::Tcp => streamforge_librqbit_core::network_policy::Traffic::PeerTcp,
+                ConnectionKind::Utp => streamforge_librqbit_core::network_policy::Traffic::PeerUtp,
                 ConnectionKind::Socks => bail!("uncontrolled incoming proxy rejected"),
             };
             network.policy.authorize(addr, traffic)?;
@@ -1178,9 +1178,11 @@ impl Session {
                         {
                             match &self.tracker_network {
                                 Some(network) => {
-                                    let url = url::Url::parse(&url).map_err(|_|anyhow::anyhow!("invalid torrent metadata URL"))?;
+                                    let url = url::Url::parse(&url).map_err(|_| {
+                                        anyhow::anyhow!("invalid torrent metadata URL")
+                                    })?;
                                     torrent_from_bytes(Bytes::from(network.get(url).await?))?
-                                },
+                                }
                                 None => torrent_from_url(&self.reqwest_client, &url).await?,
                             }
                         }

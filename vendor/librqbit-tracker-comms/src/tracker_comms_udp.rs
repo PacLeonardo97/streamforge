@@ -1,4 +1,3 @@
-use librqbit_core::network_policy::{NetworkPolicy, Traffic};
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::CStr,
@@ -6,6 +5,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use streamforge_librqbit_core::network_policy::{NetworkPolicy, Traffic};
 
 use anyhow::{Context, bail};
 use librqbit_core::{hash_id::Id20, spawn_utils::spawn_with_cancel};
@@ -271,7 +271,7 @@ impl UdpTrackerClient {
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_policy(cancel_token,bind_device,None).await
+        Self::new_with_policy(cancel_token, bind_device, None).await
     }
     pub async fn new_with_policy(
         cancel_token: CancellationToken,
@@ -315,7 +315,14 @@ impl UdpTrackerClient {
                 }
             };
 
-            if self.state.policy.as_ref().is_some_and(|p|p.authorize(addr,Traffic::TrackerUdp).is_err()) { continue; }
+            if self
+                .state
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.authorize(addr, Traffic::TrackerUdp).is_err())
+            {
+                continue;
+            }
             let (tid, response) = match Response::parse(&buf[..len], addr.is_ipv6()) {
                 Ok(r) => r,
                 Err(e) => {
@@ -328,9 +335,15 @@ impl UdpTrackerClient {
 
             let t = {
                 let mut locked = self.state.locked.write();
-                if locked.transactions.get(&tid).is_some_and(|(expected, _)| *expected == addr) {
+                if locked
+                    .transactions
+                    .get(&tid)
+                    .is_some_and(|(expected, _)| *expected == addr)
+                {
                     locked.transactions.remove(&tid).map(|(_, tx)| tx)
-                } else { None }
+                } else {
+                    None
+                }
             };
             match t {
                 Some(tx) => match tx.send(response) {
@@ -370,7 +383,9 @@ impl UdpTrackerClient {
     }
 
     async fn request(&self, addr: SocketAddr, request: Request) -> anyhow::Result<Response> {
-        if let Some(policy)=&self.state.policy { policy.authorize(addr,Traffic::TrackerUdp)?; }
+        if let Some(policy) = &self.state.policy {
+            policy.authorize(addr, Traffic::TrackerUdp)?;
+        }
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tid_g = self.reserve_transaction_id(addr, tx)?;

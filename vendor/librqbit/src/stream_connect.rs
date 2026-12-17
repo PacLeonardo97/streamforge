@@ -1,5 +1,5 @@
-use librqbit_core::network_policy::{NetworkPolicy, Traffic};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use streamforge_librqbit_core::network_policy::{NetworkPolicy, Traffic};
 
 use anyhow::{Context, bail};
 use librqbit_dualstack_sockets::ConnectOpts;
@@ -193,7 +193,11 @@ impl StreamConnector {
         &self,
         addr: SocketAddr,
     ) -> librqbit_dualstack_sockets::Result<tokio::net::TcpStream> {
-        if let Some(policy)=&self.network_policy { policy.authorize(addr,Traffic::PeerTcp).map_err(librqbit_dualstack_sockets::Error::Connect)?; }
+        if let Some(policy) = &self.network_policy {
+            policy
+                .authorize(addr, Traffic::PeerTcp)
+                .map_err(librqbit_dualstack_sockets::Error::Connect)?;
+        }
         self.with_stat(
             ConnectionKind::Tcp,
             addr.is_ipv6(),
@@ -233,7 +237,11 @@ impl StreamConnector {
         }
 
         if let Some(proxy) = self.proxy_config.as_ref() {
-            if self.network_policy.is_some() { return Err(Error::Anyhow(anyhow::anyhow!("uncontrolled proxy forbidden by destination policy"))); }
+            if self.network_policy.is_some() {
+                return Err(Error::Anyhow(anyhow::anyhow!(
+                    "uncontrolled proxy forbidden by destination policy"
+                )));
+            }
             let (r, w) = self
                 .with_stat(ConnectionKind::Socks, addr.is_ipv6(), proxy.connect(addr))
                 .await?;
@@ -273,7 +281,11 @@ impl StreamConnector {
                 }
             }
 
-            if let Some(policy)=&self.network_policy { policy.authorize(addr,Traffic::PeerUtp).map_err(librqbit_utp::Error::Send)?; }
+            if let Some(policy) = &self.network_policy {
+                policy
+                    .authorize(addr, Traffic::PeerUtp)
+                    .map_err(librqbit_utp::Error::Send)?;
+            }
             let conn = self
                 .with_stat(ConnectionKind::Utp, addr.is_ipv6(), sock.connect(addr))
                 .await?;

@@ -203,7 +203,7 @@ fn usable(address: SocketAddr) -> bool {
 // Conservative contact admission, based on IANA special-purpose registries.
 // Intentionally rejects globally reachable special-purpose exceptions too.
 fn public_unicast(ip: IpAddr) -> bool {
-    librqbit_core::network_policy::public_unicast(ip)
+    streamforge_librqbit_core::network_policy::public_unicast(ip)
 }
 
 #[cfg(test)]

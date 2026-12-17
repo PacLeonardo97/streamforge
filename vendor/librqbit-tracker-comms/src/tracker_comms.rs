@@ -1,4 +1,3 @@
-use librqbit_core::network_policy::Traffic;
 use crate::TrackerNetwork;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -6,6 +5,7 @@ use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::sync::Arc;
 use std::time::Duration;
+use streamforge_librqbit_core::network_policy::Traffic;
 
 use anyhow::Context;
 use anyhow::bail;
@@ -110,12 +110,30 @@ async fn udp_tracker_to_socket_addrs(
     port: u16,
     network: Option<&TrackerNetwork>,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
-    if let Some(network)=network {
-        let text=match host { url::Host::Domain(h)=>h.to_owned(),url::Host::Ipv4(ip)=>ip.to_string(),url::Host::Ipv6(ip)=>ip.to_string() };
-        let addresses=network.policy.resolve(&text,port,Traffic::TrackerUdp,&network.cancel).await?;
-        let v4=addresses.iter().find_map(|a|match a {SocketAddr::V4(a)=>Some(*a),_=>None});
-        let v6=addresses.iter().find_map(|a|match a {SocketAddr::V6(a)=>Some(*a),_=>None});
-        return match (v4,v6) { (Some(a),Some(b))=>Ok(UdpTrackerResolveResult::Two(a,b)),(Some(a),None)=>Ok(UdpTrackerResolveResult::One(a.into())),(None,Some(a))=>Ok(UdpTrackerResolveResult::One(a.into())),_=>anyhow::bail!("empty tracker resolution") };
+    if let Some(network) = network {
+        let text = match host {
+            url::Host::Domain(h) => h.to_owned(),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Ipv6(ip) => ip.to_string(),
+        };
+        let addresses = network
+            .policy
+            .resolve(&text, port, Traffic::TrackerUdp, &network.cancel)
+            .await?;
+        let v4 = addresses.iter().find_map(|a| match a {
+            SocketAddr::V4(a) => Some(*a),
+            _ => None,
+        });
+        let v6 = addresses.iter().find_map(|a| match a {
+            SocketAddr::V6(a) => Some(*a),
+            _ => None,
+        });
+        return match (v4, v6) {
+            (Some(a), Some(b)) => Ok(UdpTrackerResolveResult::Two(a, b)),
+            (Some(a), None) => Ok(UdpTrackerResolveResult::One(a.into())),
+            (None, Some(a)) => Ok(UdpTrackerResolveResult::One(a.into())),
+            _ => anyhow::bail!("empty tracker resolution"),
+        };
     }
     let res = match host {
         url::Host::Domain(name) => {
@@ -161,7 +179,17 @@ impl TrackerComms {
         reqwest_client: reqwest::Client,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
-        Self::start_with_network(info_hash,peer_id,trackers,stats,force_interval,announce_port,reqwest_client,udp_client,None)
+        Self::start_with_network(
+            info_hash,
+            peer_id,
+            trackers,
+            stats,
+            force_interval,
+            announce_port,
+            reqwest_client,
+            udp_client,
+            None,
+        )
     }
 
     pub fn start_with_network(
@@ -316,20 +344,29 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let bytes = if let Some(network)=&self.network {
+        let bytes = if let Some(network) = &self.network {
             network.get(url).await?
         } else {
-            let response: reqwest::Response = self.reqwest_client.get(url).send().await.map_err(|_|anyhow::anyhow!("tracker request failed"))?;
-            if !response.status().is_success() { anyhow::bail!("tracker HTTP status {}",response.status().as_u16()); }
-            response.bytes().await.map_err(|_|anyhow::anyhow!("tracker response read failed"))?.to_vec()
+            let response: reqwest::Response = self
+                .reqwest_client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("tracker request failed"))?;
+            if !response.status().is_success() {
+                anyhow::bail!("tracker HTTP status {}", response.status().as_u16());
+            }
+            response
+                .bytes()
+                .await
+                .map_err(|_| anyhow::anyhow!("tracker response read failed"))?
+                .to_vec()
         };
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
             let _ = error.failure_reason;
-            anyhow::bail!(
-                "tracker rejected announce (reason redacted)"
-            )
+            anyhow::bail!("tracker rejected announce (reason redacted)")
         };
         let response = bencode::from_bytes_with_rest::<tracker_comms_http::TrackerResponse>(&bytes)
             .map_err(|e| {

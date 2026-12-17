@@ -5,8 +5,15 @@ use super::{
     supervise_stream, words,
 };
 use crate::{CancellationToken, Error, Result};
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncRead, process::Command, sync::mpsc};
+use std::{ffi::OsString, path::Path, process::Stdio, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::{Semaphore, mpsc},
+};
+
+/// Dynamic linear audio gain callback invoked per 20 ms PCM frame (`0.0..=2.0`).
+pub type GainFn = Arc<dyn Fn() -> f32 + Send + Sync>;
 /// Opus packet duration supported by libopus. Coded duration is independent of
 /// pre-skip and final presentation trimming.
 #[derive(Debug, Clone, Copy)]
@@ -290,5 +297,321 @@ impl Ffmpeg {
         .await;
         child.finish(&result, false);
         result
+    }
+
+    /// Encode a local file into bounded Opus packets with dynamic per-frame PCM gain.
+    /// Uses a backpressured two-stage FFmpeg pipeline (decode PCM -> scale -> encode Ogg/Opus)
+    /// so runtime volume changes apply within ~100-200 ms without restarting the stream.
+    pub async fn opus_stream_live_gain(
+        &self,
+        input: &Path,
+        config: Config,
+        gain: GainFn,
+        sink: &mpsc::Sender<Packet>,
+        cancel: &CancellationToken,
+    ) -> Result<Stats> {
+        let input = local_input(input).await?;
+        self.opus_stream_live_gain_input(
+            (input.into_os_string(), "file,pipe"),
+            config,
+            gain,
+            sink,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Encode a sequential byte reader into bounded Opus packets with dynamic per-frame PCM gain.
+    /// Seeking is unsupported for sequential inputs.
+    pub async fn opus_stream_reader_live_gain(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin + Send),
+        config: Config,
+        gain: GainFn,
+        sink: &mpsc::Sender<Packet>,
+        cancel: &CancellationToken,
+    ) -> Result<Stats> {
+        if config.seek.is_some() {
+            return Err(Error::Unsupported("seeking a sequential Opus input"));
+        }
+        self.opus_stream_live_gain_input(
+            ("pipe:0".into(), "pipe"),
+            config,
+            gain,
+            sink,
+            cancel,
+            Some(reader),
+        )
+        .await
+    }
+
+    async fn opus_stream_live_gain_input(
+        &self,
+        (input, protocols): (OsString, &str),
+        config: Config,
+        gain: GainFn,
+        sink: &mpsc::Sender<Packet>,
+        cancel: &CancellationToken,
+        input_reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
+    ) -> Result<Stats> {
+        if !(1..=2).contains(&config.channels)
+            || !(6_000..=512_000).contains(&config.bit_rate)
+            || !(1..=64).contains(&config.threads)
+        {
+            return Err(Error::Invalid("invalid Opus stream configuration".into()));
+        }
+        let _permit = self.process_permit(cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut dec_args = words(&[
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            protocols,
+            "-threads",
+            &config.threads.to_string(),
+        ]);
+        if let Some(seek) = config.seek {
+            dec_args.extend(words(&["-ss", &seek.as_secs_f64().to_string()]));
+        }
+        dec_args.push("-i".into());
+        dec_args.push(input);
+        dec_args.extend(words(&[
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            &config.channels.to_string(),
+            "-ar",
+            "48000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]));
+
+        let mut decoder = Command::new(&self.config.ffmpeg)
+            .args(dec_args)
+            .stdin(if input_reader.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map(|child| self.track_child(child))?;
+
+        let enc_args = words(&[
+            "-hide_banner",
+            "-v",
+            "error",
+            "-threads",
+            &config.threads.to_string(),
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "s16le",
+            "-ac",
+            &config.channels.to_string(),
+            "-ar",
+            "48000",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            &config.bit_rate.to_string(),
+            "-vbr",
+            "on",
+            "-application",
+            "audio",
+            "-frame_duration",
+            config.frame_duration.argument(),
+            "-flush_packets",
+            "1",
+            "-page_duration",
+            config.frame_duration.microseconds(),
+            "-f",
+            "ogg",
+            "pipe:1",
+        ]);
+
+        let mut encoder = match Command::new(&self.config.ffmpeg)
+            .args(enc_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map(|child| self.track_child(child))
+        {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = decoder.kill().await;
+                let _ = decoder.wait().await;
+                let res: Result<Stats> = Err(err.into());
+                decoder.finish(&res, false);
+                return res;
+            }
+        };
+
+        let dec_stdin = decoder.stdin.take();
+        let mut dec_stdout = decoder.stdout.take().ok_or(Error::Task)?;
+        let mut enc_stdin = encoder.stdin.take().ok_or(Error::Task)?;
+        let enc_stdout = encoder.stdout.take().ok_or(Error::Task)?;
+        let enc_stderr = encoder.stderr.take().ok_or(Error::Task)?;
+
+        let mut reader = OggOpusReader::new(
+            enc_stdout,
+            super::ogg_opus::Config {
+                timeout: self.config.timeout,
+                ..Default::default()
+            },
+        )?;
+
+        // Cap pre-scaled audio to 10 frames (~200 ms) so libopus emits headers immediately
+        // while keeping live volume updates responsive.
+        let credits = Arc::new(Semaphore::new(10));
+        let credits_for_pcm = Arc::clone(&credits);
+        let cancel_for_pcm = cancel.clone();
+        let frame_bytes = 960 * usize::from(config.channels) * 2;
+
+        let pcm_pump = tokio::spawn(async move {
+            let mut frame_buf = vec![0u8; frame_bytes];
+            let mut scaled = Vec::with_capacity(frame_bytes);
+            loop {
+                let permit = tokio::select! {
+                    biased;
+                    () = cancel_for_pcm.cancelled() => break,
+                    permit = credits_for_pcm.acquire() => match permit {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                permit.forget();
+
+                let mut filled = 0usize;
+                let mut eof = false;
+                while filled < frame_buf.len() {
+                    let read_res = tokio::select! {
+                        biased;
+                        () = cancel_for_pcm.cancelled() => {
+                            eof = true;
+                            break;
+                        }
+                        res = dec_stdout.read(&mut frame_buf[filled..]) => res,
+                    };
+                    match read_res {
+                        Ok(0) | Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => filled += n,
+                    }
+                }
+                let even_n = filled & !1;
+                if even_n > 0 {
+                    scale_s16le_pcm(&frame_buf[..even_n], gain(), &mut scaled);
+                    if enc_stdin.write_all(&scaled).await.is_err() {
+                        break;
+                    }
+                    let _ = enc_stdin.flush().await;
+                }
+                if eof {
+                    break;
+                }
+            }
+            let _ = enc_stdin.shutdown().await;
+        });
+
+        let credits_for_fwd = Arc::clone(&credits);
+        let forwarding = async {
+            let mut stats = Stats::default();
+            while let Some(packet) = reader.next_packet(cancel).await? {
+                let bytes = packet.data.len() as u64;
+                let coded = u64::from(packet.samples);
+                let presentation = u64::from(packet.presentation_samples());
+                crate::core::bounded(cancel, self.config.timeout, async {
+                    sink.send(packet)
+                        .await
+                        .map_err(|_| Error::Provider("Opus sink closed".into()))
+                })
+                .await?;
+                credits_for_fwd.add_permits(1);
+                stats.bytes = stats
+                    .bytes
+                    .checked_add(bytes)
+                    .ok_or(Error::Exhausted("Opus byte count"))?;
+                stats.packets = stats
+                    .packets
+                    .checked_add(1)
+                    .ok_or(Error::Exhausted("Opus packet count"))?;
+                stats.coded_samples = stats
+                    .coded_samples
+                    .checked_add(coded)
+                    .ok_or(Error::Exhausted("Opus sample count"))?;
+                stats.presentation_samples = stats
+                    .presentation_samples
+                    .checked_add(presentation)
+                    .ok_or(Error::Exhausted("Opus presentation count"))?;
+            }
+            Ok(stats)
+        };
+
+        let encoder_finished = CancellationToken::new();
+        let feeding = super::feed_stdin(
+            input_reader,
+            dec_stdin,
+            self.config.timeout,
+            cancel,
+            &encoder_finished,
+        );
+        let operation = async {
+            let (stats, ()) = tokio::try_join!(forwarding, feeding)?;
+            Ok(stats)
+        };
+        let result = supervise_stream(
+            &mut encoder,
+            enc_stderr,
+            operation,
+            self.config.timeout,
+            self.config.stderr_bytes,
+            cancel,
+            Some(&encoder_finished),
+        )
+        .await;
+        credits.close();
+        pcm_pump.abort();
+        let _ = pcm_pump.await;
+        let _ = decoder.kill().await;
+        let _ = decoder.wait().await;
+        decoder.finish(&result, false);
+        encoder.finish(&result, false);
+        result
+    }
+}
+
+fn scale_s16le_pcm(input: &[u8], gain: f32, output: &mut Vec<u8>) {
+    let clamped = if gain.is_finite() {
+        gain.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    output.clear();
+    output.reserve(input.len());
+    for chunk in input.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
+        let scaled = (f32::from(sample) * clamped)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        output.extend_from_slice(&scaled.to_le_bytes());
     }
 }

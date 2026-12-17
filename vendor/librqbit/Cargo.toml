@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "streamforge-librqbit"
-version = "9.1.0"
+version = "9.1.1"
 authors = ["Igor Katson <igor.katson@gmail.com>"]
 build = "build.rs"
 autolib = false
@@ -158,9 +158,10 @@ optional = true
 version = "6"
 
 [dependencies.dht]
-version = "9.1.0"
+version = "=9.1.1"
+path = "../librqbit-dht"
 default-features = false
-package = "librqbit-dht"
+package = "streamforge-librqbit-dht"
 
 [dependencies.futures]
 version = "0.3"
@@ -188,6 +189,10 @@ version = "0.15"
 version = "9.1.0"
 default-features = false
 
+[dependencies.streamforge-librqbit-core]
+version = "=9.1.1"
+path = "../librqbit-core"
+
 [dependencies.librqbit-dualstack-sockets]
 version = "0.7"
 features = ["axum"]
@@ -200,7 +205,8 @@ default-features = false
 version = "9.1.0"
 
 [dependencies.librqbit-utp]
-version = "=0.7.0"
+version = "=0.7.1"
+path = "../librqbit-utp"
 features = ["export-metrics"]
 package = "streamforge-librqbit-utp"
 
@@ -335,9 +341,10 @@ optional = true
 default-features = false
 
 [dependencies.tracker_comms]
-version = "9.1.0"
+version = "=9.1.1"
+path = "../librqbit-tracker-comms"
 default-features = false
-package = "librqbit-tracker-comms"
+package = "streamforge-librqbit-tracker-comms"
 
 [dependencies.upnp-serve]
 version = "9.1.0"
