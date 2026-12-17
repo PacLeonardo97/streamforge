@@ -86,3 +86,7 @@ mod regression_20261208_153724_finish_finite_rtp_reader;
 #[cfg(feature = "torrent")]
 #[path = "20261217_184211_enforceTorrentDestinationPolicy.rs"]
 mod regression_20261217_184211_enforce_torrent_destination_policy;
+
+#[cfg(feature = "rtp")]
+#[path = "20261217_233900_retryReservedRtcpPort.rs"]
+mod regression_20261217_233900_retry_reserved_rtcp_port;

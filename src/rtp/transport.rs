@@ -129,6 +129,16 @@ pub struct SocketPair {
     rtcp: OwnedSocket,
 }
 
+fn is_retryable_adjacent_bind_error(error: &std::io::Error) -> bool {
+    // Windows returns WSAEACCES (OS error 10013 / PermissionDenied) when binding
+    // a specific UDP port that falls inside an excluded/reserved port range (e.g.,
+    // Hyper-V / WinNAT) or is exclusively owned by another process.
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+    )
+}
+
 impl SocketPair {
     /// Bind an even RTP port and reserve the adjacent odd RTCP port.
     ///
@@ -144,38 +154,67 @@ impl SocketPair {
     /// Returns the same allocation and I/O errors as [`Self::bind`].
     pub async fn bind_observed(observer: ResourceObserver) -> Result<Self> {
         const ATTEMPTS: usize = 128;
+        Self::bind_with(observer, ATTEMPTS, OwnedSocket::bind).await
+    }
 
-        for _ in 0..ATTEMPTS {
-            let rtp =
-                OwnedSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), observer.clone())
-                    .await?;
+    async fn bind_with<B, Fut>(
+        observer: ResourceObserver,
+        attempts: usize,
+        mut binder: B,
+    ) -> Result<Self>
+    where
+        B: FnMut(SocketAddrV4, ResourceObserver) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<OwnedSocket>>,
+    {
+        const MAX_HELD_CANDIDATES: usize = 32;
+        // Retain a bounded set of rejected RTP candidates for the duration of the loop
+        // so the OS does not immediately re-issue the exact same boundary port whose
+        // adjacent odd port is occupied or excluded.
+        let mut rejected = Vec::with_capacity(MAX_HELD_CANDIDATES.min(attempts));
+
+        for _ in 0..attempts {
+            let rtp = binder(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), observer.clone()).await?;
 
             let port = rtp.socket.local_addr()?.port();
 
             if port % 2 != 0 {
+                if rejected.len() == MAX_HELD_CANDIDATES {
+                    rejected.remove(0);
+                }
+                rejected.push(rtp);
                 continue;
             }
 
             let Some(rtcp_port) = port.checked_add(1) else {
+                if rejected.len() == MAX_HELD_CANDIDATES {
+                    rejected.remove(0);
+                }
+                rejected.push(rtp);
                 continue;
             };
 
-            let rtcp = match OwnedSocket::bind(
+            let rtcp = match binder(
                 SocketAddrV4::new(Ipv4Addr::LOCALHOST, rtcp_port),
                 observer.clone(),
             )
             .await
             {
                 Ok(socket) => socket,
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                Err(error) if is_retryable_adjacent_bind_error(&error) => {
+                    if rejected.len() == MAX_HELD_CANDIDATES {
+                        rejected.remove(0);
+                    }
+                    rejected.push(rtp);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
 
+            drop(rejected);
             return Ok(Self { rtp, rtcp });
         }
 
+        drop(rejected);
         Err(Error::Exhausted("RTP socket pairs"))
     }
 
@@ -334,5 +373,136 @@ mod tests {
 
         assert!(UdpSocket::bind(rtp_addr).await.is_err());
         assert!(UdpSocket::bind(rtcp_addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn retries_adjacent_rtcp_permission_denied_and_releases_rejected_candidates() {
+        let resources = ResourceObserver::new();
+        let mut injected_permission_denied = 0usize;
+
+        let pair = SocketPair::bind_with(resources.clone(), 128, |address, observer| {
+            let deny_adjacent = address.port() != 0 && injected_permission_denied < 2;
+            if deny_adjacent {
+                injected_permission_denied += 1;
+            }
+            async move {
+                if deny_adjacent {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated Windows excluded UDP port range (WSAEACCES 10013)",
+                    ));
+                }
+                OwnedSocket::bind(address, observer).await
+            }
+        })
+        .await
+        .expect("pair allocation must retry when adjacent RTCP port returns PermissionDenied");
+
+        assert_eq!(injected_permission_denied, 2);
+        let rtp = pair.rtp_addr().unwrap();
+        let rtcp = pair.rtcp_addr().unwrap();
+        assert_eq!(rtp.port() % 2, 0);
+        assert_eq!(rtcp.port(), rtp.port() + 1);
+
+        let active = resources.snapshot();
+        assert_eq!(active.owned_socket_handles, 2);
+        assert!(active.released >= 2);
+        assert_eq!(active.bound, active.released + 2);
+
+        drop(pair);
+        let released = resources.snapshot();
+        assert_eq!(released.owned_socket_handles, 0);
+        assert_eq!(released.bound, released.released);
+        assert_eq!(released.transferred, 0);
+    }
+
+    #[tokio::test]
+    async fn exhaustion_under_repeated_adjacent_permission_denied_releases_all_handles() {
+        let resources = ResourceObserver::new();
+        let mut rtcp_attempts = 0usize;
+
+        let err = SocketPair::bind_with(resources.clone(), 12, |address, observer| {
+            let is_rtcp = address.port() != 0;
+            if is_rtcp {
+                rtcp_attempts += 1;
+            }
+            let kind = if rtcp_attempts.is_multiple_of(2) {
+                std::io::ErrorKind::AddrInUse
+            } else {
+                std::io::ErrorKind::PermissionDenied
+            };
+            async move {
+                if is_rtcp {
+                    return Err(std::io::Error::new(kind, "simulated adjacent port denial"));
+                }
+                OwnedSocket::bind(address, observer).await
+            }
+        })
+        .await
+        .expect_err("bounded retry loop must report exhaustion");
+
+        assert!(matches!(err, Error::Exhausted("RTP socket pairs")));
+        let snap = resources.snapshot();
+        assert_eq!(snap.owned_socket_handles, 0);
+        assert_eq!(snap.bound, snap.released);
+        assert_eq!(snap.bound, 12);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_adjacent_error_fails_immediately_and_releases_rtp_candidate() {
+        let resources = ResourceObserver::new();
+        let mut rtcp_attempts = 0usize;
+
+        let err = SocketPair::bind_with(resources.clone(), 128, |address, observer| {
+            let is_rtcp = address.port() != 0;
+            if is_rtcp {
+                rtcp_attempts += 1;
+            }
+            async move {
+                if is_rtcp {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "non-retryable bind error",
+                    ));
+                }
+                OwnedSocket::bind(address, observer).await
+            }
+        })
+        .await
+        .expect_err("non-retryable error must fail immediately");
+
+        assert_eq!(rtcp_attempts, 1);
+        assert!(matches!(
+            err,
+            Error::Io(ref io) if io.kind() == std::io::ErrorKind::AddrNotAvailable
+        ));
+        let snap = resources.snapshot();
+        assert_eq!(snap.owned_socket_handles, 0);
+        assert_eq!(snap.bound, snap.released);
+    }
+
+    #[tokio::test]
+    async fn initial_ephemeral_bind_permission_denied_fails_without_retry() {
+        let resources = ResourceObserver::new();
+        let mut calls = 0usize;
+
+        let err = SocketPair::bind_with(resources.clone(), 128, |_address, _observer| {
+            calls += 1;
+            async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ephemeral bind forbidden",
+                ))
+            }
+        })
+        .await
+        .expect_err("PermissionDenied on ephemeral 127.0.0.1:0 bind must not retry");
+
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            err,
+            Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(resources.snapshot(), ResourceSnapshot::default());
     }
 }
