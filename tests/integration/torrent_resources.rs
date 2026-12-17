@@ -8,6 +8,7 @@ use streamforge_rs::{
     torrent::{
         Config, Engine,
         http::{Bridge, Config as BridgeConfig, TorrentFile},
+        policy::{Destination, NetworkPolicy, Traffic},
     },
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -21,7 +22,12 @@ async fn public_readers_count_repeat_reads_bridge_and_cleanup() {
         tokio::fs::write(&path, &payload).await.unwrap();
         let metadata = local_seed::metadata(&path).await;
         let (seed, address) = local_seed::seed(directory.path(), metadata.clone()).await;
-        let engine = Engine::new(Config { sessions: 1, memory_bytes: 128 * 1024, ..Default::default() }).unwrap();
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
+        let engine = Engine::new(Config { sessions: 1, memory_bytes: 128 * 1024, ..Default::default() })
+            .unwrap()
+            .with_destination_policy(policy)
+            .unwrap();
         let baseline = engine.resources();
         assert_eq!(baseline.session_limit, 1);
         assert_eq!(baseline.logical_payload_limit_bytes, 128 * 1024);

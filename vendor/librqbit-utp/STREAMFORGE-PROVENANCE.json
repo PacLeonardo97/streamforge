@@ -1,0 +1,16 @@
+{
+  "name": "streamforge-librqbit-utp",
+  "version": "0.7.0",
+  "license": "Apache-2.0",
+  "upstream_package": "librqbit-utp",
+  "upstream_repository": "https://github.com/ikatson/librqbit-utp",
+  "upstream_revision": "06e1c53c8df6edb2830d6aab64a6d4bed8479908",
+  "source_tree_sha256": "7b3f774e41acb7a3df03f4f62fff8a51e65828a43ab2e48c0ae185b1396ad8f8",
+  "candidate_manifest_sha256": "9faf21c4540a3394d9f64a5b17c0b695abe8789519b30a47aa21a45cde056370",
+  "candidate_source_fixes": [
+    "src/stream_dispatch.rs",
+    "src/congestion/cubic.rs"
+  ],
+  "revision_verified": true,
+  "engine_modification_notice": null
+}

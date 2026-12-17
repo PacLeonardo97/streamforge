@@ -188,3 +188,12 @@ required-features = ["rtp"]
 name = "rtp_reader"
 path = "tests/integration/rtp_reader.rs"
 required-features = ["ffmpeg", "rtp"]
+
+# Local, owner-authorized transport hooks. These patches are not inherited by consumers.
+[patch.crates-io]
+streamforge-librqbit = { path = "vendor/librqbit" }
+librqbit-core = { path = "vendor/librqbit-core" }
+librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+
+streamforge-librqbit-utp = { path = "vendor/librqbit-utp" }

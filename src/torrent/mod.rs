@@ -3,6 +3,13 @@
 //! Progressive mode downloads pieces requested by active reader windows.
 //! No media files are written to disk. Logical allocation accounting is not RSS.
 pub mod cache;
+/// Shared immutable destination policy and controlled DNS resolver contracts.
+pub mod policy {
+    pub use librqbit_core::network_policy::{
+        Destination, NetworkPolicy, ResolveFuture, Resolver, Traffic,
+    };
+}
+
 /// Explicit bootstrap-contact checkpoint configuration.
 pub mod dht;
 /// Bounded in-memory/file stores for optional public DHT contacts.
@@ -248,6 +255,7 @@ pub struct EngineResources {
 /// A bounded session factory with shared logical storage and reader counters.
 pub struct Engine {
     config: Config,
+    network_policy: Arc<policy::NetworkPolicy>,
     reader_counters: Arc<read_metrics::Counters>,
     budget: Budget,
     slots: Arc<Semaphore>,
@@ -298,6 +306,7 @@ impl Engine {
             return Err(Error::Invalid("torrent limits must be positive".into()));
         }
         Ok(Self {
+            network_policy: Arc::new(policy::NetworkPolicy::default()),
             reader_counters: Arc::new(read_metrics::Counters::default()),
             budget: Budget::new("torrent RAM", config.memory_bytes),
             slots: Arc::new(Semaphore::new(config.sessions)),
@@ -305,6 +314,18 @@ impl Engine {
             progressive: None,
             dht_contacts: None,
         })
+    }
+    /// Configure a finite destination policy before starting sessions.
+    /// Defaults to public unicast only. Local fixtures must explicitly pin each
+    /// numeric endpoint, port and transport; policy is shared by all I/O paths.
+    pub fn with_destination_policy(mut self, policy: Arc<policy::NetworkPolicy>) -> Result<Self> {
+        if self.slots.available_permits() != self.config.sessions {
+            return Err(Error::Invalid(
+                "cannot replace policy with active sessions".into(),
+            ));
+        }
+        self.network_policy = policy;
+        Ok(self)
     }
     /// Attach optional bootstrap-contact persistence. Public discovery must already
     /// be explicitly enabled. Private metadata is rejected before session startup.
@@ -412,6 +433,11 @@ impl Engine {
         if peers.len() > self.config.peers {
             return Err(Error::Exhausted("initial peers"));
         }
+        for peer in &peers {
+            self.network_policy
+                .authorize(*peer, policy::Traffic::PeerTcp)
+                .map_err(|_| Error::Invalid("initial peer denied by destination policy".into()))?;
+        }
         let slot = self
             .slots
             .clone()
@@ -448,6 +474,7 @@ impl Engine {
                 Session::new_with_opts(
                     std::env::temp_dir(),
                     SessionOptions {
+                        network_policy: Some(self.network_policy.clone()),
                         dht: self.config.public_discovery.then_some(DhtSessionConfig {
                             bootstrap_addrs: bootstrap,
                             port: None,

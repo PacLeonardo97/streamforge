@@ -49,7 +49,7 @@ Next action: follow the first ready unvalidated record in dependency order.
 
 | ID | Description | State | Dependencies | Files | Acceptance |
 | --- | --- | --- | --- | --- | --- |
-| B.1 | Effective torrent destination enforcement | PENDING | A.2 | vendor/librqbit; src/torrent | DNS, redirects, trackers, peers, DHT and PEX authorized at I/O |
+| B.1 | Effective torrent destination enforcement | VALIDATED | Owner approval for transport dependency changes | src/torrent; ADR 0006; vendor/librqbit*; tests/regression/20261217_184211_enforceTorrentDestinationPolicy.rs | DNS, redirects, trackers, metadata/live peers, DHT and PEX authorized at I/O (validated locally on macOS ARM64; Linux/Windows CI & distribution pending) |
 | B.2 | Public/private discovery isolation | IMPLEMENTED | B.1 | src/torrent/mod.rs; tests | Prove private metadata policy and document unresolved magnet identity |
 | B.3 | Progressive storage and recovery | IMPLEMENTED | A.2 | src/torrent/piece_storage.rs; tests | Large local payload, seeks, eviction, failure, concurrent readers and cleanup |
 | B.4 | DHT persistence review | IMPLEMENTED | B.1 | src/torrent/dht.rs; src/torrent/dht_store.rs | Bounded contacts suffice or justified backend state extension |
@@ -315,3 +315,79 @@ Preserve the reported failure and add a new registered UTC regression before any
 fix where feasible. Do not turn a passing retry into a resolution claim. Then
 rerun consumer gates and latest library feature isolation, updating exact results.
 Keep NCSA approval and independent backend distribution/security blockers explicit.
+
+
+## Torrent destination-policy approval checkpoint — 2026-12-17
+
+Updated UTC: 2026-12-17T18:38:12.074425+00:00. Reference commit:
+`10e970ca9d4f9f048ef9e7c2e42ae8c7e12c0e4b` (fresh `origin/main`).
+Branch: `feat/torrent-destination-policy`; worktree:
+`/Users/pacheco/Desktop/worktrees/streamforge/feat-torrent-destination-policy`.
+
+Task: https://app.notion.com/p/439e16776288815ebfb3cdd8709e6ed8 .
+B.1 is BLOCKED pending owner approval under the task's explicit limits; it is not
+IMPLEMENTED or VALIDATED. ADR 0006 now contains the current per-path I/O inventory,
+including the metadata-reader path not covered by later live-peer allowlists and
+the real micro-TP Transport seam not injectable through engine SessionOptions.
+
+Only this checkpoint and ADR 0006 changed. No runtime/dependency/public API change,
+new fork, egress infrastructure, publication or consumer modification occurred.
+No new security contract has been installed. Existing private-metainfo validation
+and bounded checkpoint admission remain distinct from full destination filtering.
+
+Validation: locked offline all-feature Cargo metadata completed successfully.
+Source inspection covered trackers HTTP(S)/UDP, redirects/DNS, DHT bootstrap/retries/
+learned nodes/replies, metadata/live peers, PEX, stored contacts and available
+TCP/SOCKS/micro-TP boundaries. Baseline functional quality gates are recorded below
+when complete; they do not test an unimplemented security policy.
+
+Next action: obtain explicit owner approval for native Rust dependency hooks or an
+alternative in ADR 0006. If approved, add a dedicated registered UTC regression
+before the fix, inject local destination observers/resolvers, propagate one typed
+policy to each real connect/send boundary, preserve BEP27 and finite fixture
+exceptions, then run the full applicable feature/platform/security validation.
+Do not implement static-only or post-connection filtering as complete protection.
+
+
+### Authorized implementation validated locally (macOS ARM64)
+
+Updated UTC: 2026-12-17T21:22:01Z. Reference commit:
+`10e970ca9d4f9f048ef9e7c2e42ae8c7e12c0e4b` (uncommitted working tree on
+`feat/torrent-destination-policy` in
+`/Users/pacheco/Desktop/worktrees/streamforge/feat-torrent-destination-policy`).
+
+B.1 is `VALIDATED` on macOS ARM64 (`aarch64-apple-darwin`) under the owner-approved
+local `[patch.crates-io]` vendor patches (`vendor/librqbit-core`, `vendor/librqbit-dht`,
+`vendor/librqbit-tracker-comms`, `vendor/librqbit-utp`, `vendor/librqbit`).
+
+Implemented contract:
+- `streamforge_rs::torrent::policy::{NetworkPolicy, Destination, Traffic, Resolver, ResolveFuture}`
+  re-exported from `librqbit_core::network_policy`, wired via `Engine::with_destination_policy`
+  into both standard and progressive sessions (`SessionOptions::network_policy`).
+- Default policy is `NetworkPolicy::public_internet()` (denies IPv4/IPv6 private, loopback,
+  link-local, IPv4-mapped, NAT64, multicast, broadcast, unspecified, reserved and port 0).
+- Every numeric connect/send/recv boundary (`StreamConnector` TCP/uTP, `UtpSocket`,
+  `DhtWorker` bootstrap + learned nodes + replies, `UdpTrackerClient`, `TrackerNetwork`
+  HTTP/HTTPS with single pinned resolution per hop, no proxy, bounded 5 redirects, no TLS
+  downgrade, URL credential/fragment rejection and error redaction, plus incoming peers)
+  enforces the same immutable policy before network I/O.
+- Uncontrolled LSD, `blocklist_url`, `allowlist_url`, `proxy_url` and UPnP are rejected
+  when a destination policy is active. Local test fixtures opt in with exact finite pinned
+  exceptions (`NetworkPolicy::pinned`).
+
+Executed validation (macOS ARM64):
+- `cargo fmt --all -- --check`: exit 0
+- `cargo check --all-targets --all-features --locked`: exit 0
+- `cargo clippy --all-targets --all-features --locked -- -D warnings`: exit 0
+- `cargo test --all-targets --all-features --locked`: exit 0 (164 unit + all integration/E2E/bench + 69 regression tests, including 13 real-socket destination-policy tests covering IPv4/IPv6, special ranges, DNS rebinding, HTTP tracker redirects/peers/credentials, UDP trackers, DHT learned nodes, PEX peers, BEP27 private torrents, cancellation and cleanup)
+- `cargo test --doc --all-features --locked`: exit 0 (1 passed)
+- `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked`: exit 0
+- `python3 -B scripts/check-regressions.py`: exit 0 (`Verified and executed 69 regression tests in 23 files`)
+- `python3 -B scripts/check-feature-isolation.py`: exit 0 (`Verified all 32 feature subsets and backend dependency isolation`)
+- `cargo audit` (0.23.0): exit 0 (0 vulnerabilities; 4 pre-existing allowed warnings: `chrono 0.4.45` unmaintained RUSTSEC-2026-0543, `serde`/`serde_core`/`serde_derive 1.0.229` yanked)
+- `cargo deny --all-features check` (0.22.2): exit 0 (`advisories ok, bans ok, licenses ok, sources ok`)
+
+Remaining limitations and next action:
+- Untested platforms: Linux x86_64, Linux ARM64 and Windows x86_64 have not been executed locally and require CI validation after authorized commit/push.
+- Distribution caveat: `[patch.crates-io]` entries are local to this repository and are not inherited by external consumers (`pentelho-soundbar`) until patched backend crates and `streamforge-rs` are published under separate explicit owner authorization.
+- No commit, push, merge, consumer change or crate publication has been performed.
