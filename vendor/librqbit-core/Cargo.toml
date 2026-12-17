@@ -2,7 +2,7 @@
 edition = "2024"
 name = "streamforge-librqbit-core"
 version = "9.1.1"
-description = "Shared torrent transport destination policy for streamforge-librqbit crates."
+description = "Internal infrastructure component of streamforge-rs. Not intended for standalone use."
 documentation = "https://docs.rs/streamforge-librqbit-core"
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,5 +14,5 @@ name = "streamforge_librqbit_core"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["macros", "net", "time"] }
 tokio-util = "0.7"
