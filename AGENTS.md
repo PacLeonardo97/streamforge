@@ -223,3 +223,16 @@ UTC update time. Use PENDING, IN_PROGRESS, IMPLEMENTED, VALIDATED, BLOCKED or
 NOT_APPLICABLE honestly. Keep a concrete `Next Action` section so interrupted work
 can resume from this document, current code and applicable AGENTS.md instructions.
 Historical test counts are not current validation. Preserve unrelated rules.
+
+## Mandatory Git Worktree Policy
+
+- Never create Git worktrees under `/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`, or any other temporary directory.
+- All agent-created worktrees must reside under `$HOME/Desktop/worktrees/<repository-name>/<branch-name>`.
+- Replace `/` in branch names with `-` when generating directory names.
+- Always inspect `git worktree list` before creating a new worktree.
+- Reuse existing worktrees when appropriate.
+- Never create duplicate worktrees for the same branch.
+- Report the absolute worktree path before starting implementation.
+- Never remove worktrees containing uncommitted changes or active agent sessions.
+- After an approved merge, remove the corresponding worktree safely and prune obsolete Git metadata.
+- Never modify the primary repository working directory when assigned to an isolated worktree.
