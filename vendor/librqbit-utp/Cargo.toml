@@ -24,6 +24,7 @@ documentation = "https://docs.rs/streamforge-librqbit-utp"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/PacLeonardo97/streamforge"
+exclude = ["Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock", ".DS_Store"]
 
 [features]
 default = []

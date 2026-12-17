@@ -7,6 +7,7 @@ documentation = "https://docs.rs/streamforge-librqbit-core"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/PacLeonardo97/streamforge"
+exclude = ["Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock", ".DS_Store"]
 resolver = "2"
 
 [lib]
