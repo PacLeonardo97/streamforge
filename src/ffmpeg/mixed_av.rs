@@ -17,11 +17,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::{Notify, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, mpsc},
     task::JoinHandle,
 };
 
-use super::{Ffmpeg, opus_stream::GainFn};
+use super::{Ffmpeg, OwnedChild, opus_stream::GainFn};
 use crate::{Error, Result};
 
 /// Input source for a mixed video/audio RTP session.
@@ -29,8 +29,9 @@ use crate::{Error, Result};
 pub enum MixedAvInput {
     /// Local media file on disk.
     LocalFile(PathBuf),
-    /// Loopback HTTP Range bridge URL (`http://127.0.0.1:...`).
-    LoopbackUrl(String),
+    /// Typed, unforgeable capability handle referencing a live Streamforge HTTP Range bridge.
+    #[cfg(feature = "torrent")]
+    Bridge(crate::torrent::http::BridgeEndpoint),
     /// External sequential byte stream fed via `MixedAvSession::take_stdin`.
     Pipe,
 }
@@ -102,10 +103,11 @@ pub enum MixedAvOutcome {
     Failed(String),
 }
 
-/// Owns the loopback RTP sockets, FFmpeg subprocesses and background tasks for one A/V segment.
+/// Owns the loopback RTP sockets, FFmpeg subprocesses, process permits, and background tasks for one A/V segment.
 pub struct MixedAvSession {
-    source: Child,
-    audio: Child,
+    source: Option<OwnedChild>,
+    audio: Option<OwnedChild>,
+    _permits: Option<OwnedSemaphorePermit>,
     source_stdin: Option<ChildStdin>,
     packets: mpsc::Receiver<MixedAvPacket>,
     tasks: Vec<JoinHandle<()>>,
@@ -121,6 +123,8 @@ impl Drop for MixedAvSession {
         for task in &self.tasks {
             task.abort();
         }
+        // Release process permits on drop as well as explicit shutdown.
+        let _ = self._permits.take();
     }
 }
 
@@ -142,12 +146,16 @@ impl MixedAvSession {
 
     /// Poll whether the underlying FFmpeg subprocesses are still running, completed, or failed.
     pub fn try_outcome(&mut self) -> Result<MixedAvOutcome> {
-        if let Some(status) = self.source.try_wait()? {
+        let Some(source) = self.source.as_mut() else {
+            return Ok(MixedAvOutcome::Completed);
+        };
+        if let Some(status) = source.try_wait()? {
             if !status.success() {
                 return Ok(MixedAvOutcome::Failed(self.error_or("FFmpeg video failed")));
             }
             if self.pcm_task.is_finished()
-                && let Some(audio_status) = self.audio.try_wait()?
+                && let Some(audio) = self.audio.as_mut()
+                && let Some(audio_status) = audio.try_wait()?
             {
                 return Ok(if audio_status.success() {
                     MixedAvOutcome::Completed
@@ -156,7 +164,8 @@ impl MixedAvSession {
                 });
             }
         }
-        if let Some(audio_status) = self.audio.try_wait()?
+        if let Some(audio) = self.audio.as_mut()
+            && let Some(audio_status) = audio.try_wait()?
             && !audio_status.success()
         {
             return Ok(MixedAvOutcome::Failed(
@@ -166,7 +175,7 @@ impl MixedAvSession {
         Ok(MixedAvOutcome::Running)
     }
 
-    /// Stop all tasks, kill and reap both FFmpeg subprocesses, and release owned loopback sockets.
+    /// Stop all tasks, kill and reap both FFmpeg subprocesses, release permits, and close owned loopback sockets.
     pub async fn shutdown(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.source_stdin.take();
@@ -174,14 +183,22 @@ impl MixedAvSession {
         for task in &self.tasks {
             task.abort();
         }
-        let _ = self.source.kill().await;
-        let _ = self.source.wait().await;
-        let _ = self.audio.kill().await;
-        let _ = self.audio.wait().await;
+        let ok: Result<()> = Ok(());
+        if let Some(mut source) = self.source.take() {
+            let _ = source.kill().await;
+            let _ = source.wait().await;
+            source.finish(&ok, false);
+        }
+        if let Some(mut audio) = self.audio.take() {
+            let _ = audio.kill().await;
+            let _ = audio.wait().await;
+            audio.finish(&ok, false);
+        }
         let _ = (&mut self.pcm_task).await;
         for task in &mut self.tasks {
             let _ = task.await;
         }
+        let _ = self._permits.take();
     }
 
     fn error_or(&self, fallback: &str) -> String {
@@ -216,36 +233,61 @@ impl Ffmpeg {
             return Err(Error::Invalid("invalid mixed A/V configuration".into()));
         }
 
-        let (input_arg, piped) = match &input {
-            MixedAvInput::LocalFile(path) => (path.to_string_lossy().into_owned(), false),
-            MixedAvInput::LoopbackUrl(url) => {
-                if !url.starts_with("http://127.0.0.1:") {
-                    return Err(Error::Invalid(
-                        "mixed A/V URL must be a loopback HTTP bridge".into(),
-                    ));
+        let (input_arg, protocols, piped) = match &input {
+            MixedAvInput::LocalFile(path) => (
+                path.to_string_lossy().into_owned(),
+                "file,pipe,rtp,udp",
+                false,
+            ),
+            #[cfg(feature = "torrent")]
+            MixedAvInput::Bridge(endpoint) => {
+                if !endpoint.is_active() {
+                    return Err(Error::Invalid("HTTP bridge is no longer active".into()));
                 }
-                (url.clone(), false)
+                (endpoint.url().to_owned(), "http,tcp,pipe,rtp,udp", false)
             }
-            MixedAvInput::Pipe => ("pipe:0".to_owned(), true),
+            MixedAvInput::Pipe => ("pipe:0".to_owned(), "pipe,rtp,udp", true),
         };
+
+        if self.config.processes < 2 {
+            return Err(Error::Exhausted("process pool"));
+        }
+        let permits = tokio::time::timeout(
+            self.config.timeout,
+            self.permits.clone().acquire_many_owned(2),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Exhausted("process pool"))?;
 
         let video_sock = UdpSocket::bind("127.0.0.1:0").await?;
         let audio_sock = UdpSocket::bind("127.0.0.1:0").await?;
         let video_port = video_sock.local_addr()?.port();
         let audio_port = audio_sock.local_addr()?.port();
 
-        let source_args = build_source_args(&input_arg, piped, video_port, &config);
-        let mut audio = spawn_audio_rtp_encoder(&self.config.ffmpeg, audio_port, &config)?;
-        let mut source = Command::new(&self.config.ffmpeg)
+        let source_args = build_source_args(&input_arg, protocols, piped, video_port, &config);
+        let mut audio = self.track_child(spawn_audio_rtp_encoder(
+            &self.config.ffmpeg,
+            audio_port,
+            &config,
+        )?);
+        let mut source = match Command::new(&self.config.ffmpeg)
             .args(source_args)
             .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .inspect_err(|_| {
-                let _ = audio.start_kill();
-            })?;
+        {
+            Ok(child) => self.track_child(child),
+            Err(err) => {
+                let _ = audio.kill().await;
+                let _ = audio.wait().await;
+                let err_res: Result<MixedAvSession> = Err(Error::from(err));
+                audio.finish(&err_res, false);
+                return err_res;
+            }
+        };
 
         let errors = Arc::new(Mutex::new(String::new()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -274,8 +316,9 @@ impl Ffmpeg {
         let source_stdin = source.stdin.take();
 
         Ok(MixedAvSession {
-            source,
-            audio,
+            source: Some(source),
+            audio: Some(audio),
+            _permits: Some(permits),
             source_stdin,
             packets: pkt_rx,
             tasks,
@@ -299,6 +342,8 @@ fn spawn_audio_rtp_encoder(
             "-loglevel",
             "error",
             "-nostdin",
+            "-protocol_whitelist",
+            "pipe,rtp,udp",
             "-probesize",
             "32",
             "-analyzeduration",
@@ -339,11 +384,19 @@ fn spawn_audio_rtp_encoder(
         .map_err(Error::from)
 }
 
-fn build_source_args(input: &str, piped: bool, port: u16, config: &MixedAvConfig) -> Vec<String> {
+fn build_source_args(
+    input: &str,
+    protocols: &str,
+    piped: bool,
+    port: u16,
+    config: &MixedAvConfig,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
+        "-protocol_whitelist".into(),
+        protocols.into(),
         "-filter_threads".into(),
         "1".into(),
     ];
@@ -727,5 +780,148 @@ mod tests {
         session.shutdown().await;
         assert!(video_pkts > 0, "expected VP8 RTP packets");
         assert!(audio_pkts > 0, "expected Opus RTP packets");
+        assert_eq!(api.resources().admitted_operation_permits, 0);
+        assert_eq!(api.resources().owned_child_handles, 0);
+        assert_eq!(api.resources().reaped, 2);
+    }
+
+    #[tokio::test]
+    async fn mixed_av_enforces_process_pool_limits_and_releases_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let webm = dir.path().join("sample.webm");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=10:duration=2.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.0",
+                "-c:v",
+                "libvpx",
+                "-c:a",
+                "libopus",
+                "-y",
+            ])
+            .arg(&webm)
+            .status()
+            .await
+            .expect("ffmpeg required");
+        assert!(status.success());
+
+        // Pool smaller than 2 cannot admit a 2-process mixed A/V session.
+        let tiny_pool = Ffmpeg::new(crate::ffmpeg::Config {
+            processes: 1,
+            timeout: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .unwrap();
+        let rejected = tiny_pool
+            .spawn_mixed_av_rtp(
+                MixedAvInput::LocalFile(webm.clone()),
+                MixedAvConfig::default(),
+                Arc::new(|| 1.0),
+            )
+            .await;
+        assert!(matches!(rejected, Err(Error::Exhausted(_))));
+        assert_eq!(tiny_pool.resources().started, 0);
+
+        // Pool of 2 admits exactly one mixed A/V session and blocks a concurrent second one.
+        let pool = Ffmpeg::new(crate::ffmpeg::Config {
+            processes: 2,
+            timeout: Duration::from_millis(250),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut first = pool
+            .spawn_mixed_av_rtp(
+                MixedAvInput::LocalFile(webm.clone()),
+                MixedAvConfig {
+                    width: 64,
+                    height: 48,
+                    fps: 10,
+                    video_bitrate_kbps: 200,
+                    audio_bitrate_kbps: 64,
+                    threads: 1,
+                    ..MixedAvConfig::default()
+                },
+                Arc::new(|| 1.0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pool.resources().admitted_operation_permits, 2);
+        assert_eq!(pool.resources().owned_child_handles, 2);
+
+        let second = pool
+            .spawn_mixed_av_rtp(
+                MixedAvInput::LocalFile(webm.clone()),
+                MixedAvConfig::default(),
+                Arc::new(|| 1.0),
+            )
+            .await;
+        assert!(
+            matches!(second, Err(Error::Timeout)),
+            "second concurrent session must be blocked by process limit"
+        );
+
+        first.shutdown().await;
+        assert_eq!(pool.resources().admitted_operation_permits, 0);
+        assert_eq!(pool.resources().owned_child_handles, 0);
+
+        // Dropping a session without explicit shutdown must also release its permits.
+        let dropped = pool
+            .spawn_mixed_av_rtp(
+                MixedAvInput::LocalFile(webm),
+                MixedAvConfig {
+                    width: 64,
+                    height: 48,
+                    fps: 10,
+                    video_bitrate_kbps: 200,
+                    audio_bitrate_kbps: 64,
+                    threads: 1,
+                    ..MixedAvConfig::default()
+                },
+                Arc::new(|| 1.0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pool.resources().admitted_operation_permits, 2);
+        drop(dropped);
+        assert_eq!(pool.resources().admitted_operation_permits, 0);
+    }
+
+    #[cfg(feature = "torrent")]
+    #[tokio::test]
+    async fn mixed_av_bridge_endpoint_rejects_stopped_bridge() {
+        use crate::torrent::http::{Bridge, Config as BridgeConfig, LocalFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dummy.bin");
+        tokio::fs::write(&file, vec![0u8; 256]).await.unwrap();
+        let source = LocalFile::open(&file).await.unwrap();
+        let bridge = Bridge::start(Arc::new(source), BridgeConfig::default())
+            .await
+            .unwrap();
+        let endpoint = bridge.endpoint();
+        assert!(endpoint.is_active());
+        bridge.shutdown().await.unwrap();
+        assert!(!endpoint.is_active());
+
+        let pool = Ffmpeg::new(crate::ffmpeg::Config::default()).unwrap();
+        let result = pool
+            .spawn_mixed_av_rtp(
+                MixedAvInput::Bridge(endpoint),
+                MixedAvConfig::default(),
+                Arc::new(|| 1.0),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Invalid(_))));
+        assert_eq!(pool.resources().admitted_operation_permits, 0);
+        assert_eq!(pool.resources().started, 0);
     }
 }

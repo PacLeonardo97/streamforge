@@ -361,7 +361,7 @@ impl Ffmpeg {
         {
             return Err(Error::Invalid("invalid Opus stream configuration".into()));
         }
-        let _permit = self.process_permit(cancel).await?;
+        let _permits = self.process_permits(2, cancel).await?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -402,7 +402,7 @@ impl Ffmpeg {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map(|child| self.track_child(child))?;
@@ -465,9 +465,14 @@ impl Ffmpeg {
 
         let dec_stdin = decoder.stdin.take();
         let mut dec_stdout = decoder.stdout.take().ok_or(Error::Task)?;
+        let dec_stderr = decoder.stderr.take().ok_or(Error::Task)?;
         let mut enc_stdin = encoder.stdin.take().ok_or(Error::Task)?;
         let enc_stdout = encoder.stdout.take().ok_or(Error::Task)?;
         let enc_stderr = encoder.stderr.take().ok_or(Error::Task)?;
+
+        let dec_stderr_limit = self.config.stderr_bytes;
+        let dec_stderr_task =
+            tokio::spawn(async move { super::capture(dec_stderr, dec_stderr_limit).await });
 
         let mut reader = OggOpusReader::new(
             enc_stdout,
@@ -487,10 +492,14 @@ impl Ffmpeg {
         let pcm_pump = tokio::spawn(async move {
             let mut frame_buf = vec![0u8; frame_bytes];
             let mut scaled = Vec::with_capacity(frame_bytes);
+            let mut outcome: Result<()> = Ok(());
             loop {
                 let permit = tokio::select! {
                     biased;
-                    () = cancel_for_pcm.cancelled() => break,
+                    () = cancel_for_pcm.cancelled() => {
+                        outcome = Err(Error::Cancelled);
+                        break;
+                    }
                     permit = credits_for_pcm.acquire() => match permit {
                         Ok(p) => p,
                         Err(_) => break,
@@ -504,13 +513,19 @@ impl Ffmpeg {
                     let read_res = tokio::select! {
                         biased;
                         () = cancel_for_pcm.cancelled() => {
+                            outcome = Err(Error::Cancelled);
                             eof = true;
                             break;
                         }
                         res = dec_stdout.read(&mut frame_buf[filled..]) => res,
                     };
                     match read_res {
-                        Ok(0) | Err(_) => {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Err(err) => {
+                            outcome = Err(Error::Io(err));
                             eof = true;
                             break;
                         }
@@ -518,18 +533,31 @@ impl Ffmpeg {
                     }
                 }
                 let even_n = filled & !1;
-                if even_n > 0 {
+                if even_n > 0 && outcome.is_ok() {
                     scale_s16le_pcm(&frame_buf[..even_n], gain(), &mut scaled);
-                    if enc_stdin.write_all(&scaled).await.is_err() {
+                    if let Err(err) = enc_stdin.write_all(&scaled).await {
+                        outcome = if cancel_for_pcm.is_cancelled() {
+                            Err(Error::Cancelled)
+                        } else {
+                            Err(Error::Io(err))
+                        };
                         break;
                     }
-                    let _ = enc_stdin.flush().await;
+                    if let Err(err) = enc_stdin.flush().await {
+                        outcome = if cancel_for_pcm.is_cancelled() {
+                            Err(Error::Cancelled)
+                        } else {
+                            Err(Error::Io(err))
+                        };
+                        break;
+                    }
                 }
                 if eof {
                     break;
                 }
             }
             let _ = enc_stdin.shutdown().await;
+            outcome
         });
 
         let credits_for_fwd = Arc::clone(&credits);
@@ -578,7 +606,7 @@ impl Ffmpeg {
             let (stats, ()) = tokio::try_join!(forwarding, feeding)?;
             Ok(stats)
         };
-        let result = supervise_stream(
+        let enc_result = supervise_stream(
             &mut encoder,
             enc_stderr,
             operation,
@@ -588,14 +616,68 @@ impl Ffmpeg {
             Some(&encoder_finished),
         )
         .await;
-        credits.close();
-        pcm_pump.abort();
-        let _ = pcm_pump.await;
-        let _ = decoder.kill().await;
-        let _ = decoder.wait().await;
-        decoder.finish(&result, false);
-        encoder.finish(&result, false);
-        result
+
+        let mut final_result = enc_result;
+        let mut decoder_unsuccessful = false;
+
+        if final_result.is_ok() && !cancel.is_cancelled() {
+            // Normal encoder EOF: wait for pcm_pump and the PCM decoder's real exit status
+            // so a mid-stream decoder failure after partial playback is never masked as clean EOF.
+            let pump_result = tokio::time::timeout(self.config.timeout, pcm_pump).await;
+            match pump_result {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => final_result = Err(err),
+                Ok(Err(_)) => final_result = Err(Error::Task),
+                Err(_) => final_result = Err(Error::Timeout),
+            }
+
+            let dec_status = tokio::time::timeout(self.config.timeout, decoder.wait()).await;
+            match dec_status {
+                Ok(Ok(status)) => {
+                    if !status.success() {
+                        decoder_unsuccessful = true;
+                        if final_result.is_ok() {
+                            final_result =
+                                Err(Error::Provider(format!("PCM decoder exited with {status}")));
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    if final_result.is_ok() {
+                        final_result = Err(Error::Io(err));
+                    }
+                }
+                Err(_) => {
+                    let _ = decoder.kill().await;
+                    let _ = decoder.wait().await;
+                    if final_result.is_ok() {
+                        final_result = Err(Error::Timeout);
+                    }
+                }
+            }
+
+            let stderr_res = tokio::time::timeout(self.config.timeout, dec_stderr_task).await;
+            if let Ok(Ok(Err(err))) = stderr_res
+                && final_result.is_ok()
+            {
+                final_result = Err(err);
+            }
+        } else {
+            credits.close();
+            pcm_pump.abort();
+            let _ = pcm_pump.await;
+            dec_stderr_task.abort();
+            let _ = dec_stderr_task.await;
+            let _ = decoder.kill().await;
+            let _ = decoder.wait().await;
+            if cancel.is_cancelled() {
+                final_result = Err(Error::Cancelled);
+            }
+        }
+
+        decoder.finish(&final_result, decoder_unsuccessful);
+        encoder.finish(&final_result, false);
+        final_result
     }
 }
 

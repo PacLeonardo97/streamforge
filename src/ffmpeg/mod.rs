@@ -148,7 +148,7 @@ fn increment(counter: &AtomicU64) {
         Some(n.saturating_add(1))
     });
 }
-struct OwnedChild {
+pub(super) struct OwnedChild {
     child: tokio::process::Child,
     resources: Arc<Resources>,
     confirmed: bool,
@@ -165,7 +165,7 @@ impl std::ops::DerefMut for OwnedChild {
     }
 }
 impl OwnedChild {
-    fn finish<T>(&mut self, result: &Result<T>, unsuccessful_exit: bool) {
+    pub(super) fn finish<T>(&mut self, result: &Result<T>, unsuccessful_exit: bool) {
         if self.child.id().is_none() {
             self.confirmed = true;
             increment(&self.resources.reaped);
@@ -437,7 +437,7 @@ impl Ffmpeg {
             failed: r.failed.load(Ordering::Relaxed),
         }
     }
-    fn track_child(&self, child: tokio::process::Child) -> OwnedChild {
+    pub(super) fn track_child(&self, child: tokio::process::Child) -> OwnedChild {
         increment(&self.resources.started);
         increment(&self.resources.owned);
         OwnedChild {
@@ -450,9 +450,19 @@ impl Ffmpeg {
         &'a self,
         cancel: &CancellationToken,
     ) -> Result<SemaphorePermit<'a>> {
+        self.process_permits(1, cancel).await
+    }
+    pub(super) async fn process_permits<'a>(
+        &'a self,
+        count: u32,
+        cancel: &CancellationToken,
+    ) -> Result<SemaphorePermit<'a>> {
+        if self.config.processes < count as usize {
+            return Err(Error::Exhausted("process pool"));
+        }
         tokio::select! { biased;
             () = cancel.cancelled() => Err(Error::Cancelled),
-            permit = self.permits.acquire() => permit.map_err(|_| Error::Exhausted("process pool"))
+            permit = self.permits.acquire_many(count) => permit.map_err(|_| Error::Exhausted("process pool"))
         }
     }
     // Caller retains a process permit through child reaping and owned-file cleanup.

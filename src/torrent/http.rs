@@ -1,6 +1,14 @@
 //! Loopback-only HTTP/1.1 byte-range bridge with bounded connections and headers.
 use crate::core::{CancellationToken, Error, Reader, Result, SeekableRead};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -106,11 +114,30 @@ impl Default for Config {
         }
     }
 }
+/// Typed, unforgeable capability handle referencing a live loopback [`Bridge`].
+/// Can only be obtained from [`Bridge::endpoint`]; external callers cannot forge arbitrary URLs.
+#[derive(Clone, Debug)]
+pub struct BridgeEndpoint {
+    #[cfg_attr(not(all(feature = "ffmpeg", feature = "rtp")), allow(dead_code))]
+    url: Arc<str>,
+    cancel: CancellationToken,
+}
+impl BridgeEndpoint {
+    #[cfg(all(feature = "ffmpeg", feature = "rtp"))]
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+    /// Returns `true` while the originating [`Bridge`] has not been shut down or dropped.
+    pub fn is_active(&self) -> bool {
+        !self.cancel.is_cancelled()
+    }
+}
 /// Owned listening socket and worker task. URL includes a random capability path;
 /// consumers must keep it private. Explicit shutdown cancels and joins requests.
 pub struct Bridge {
-    url: String,
+    url: Arc<str>,
     cancel: CancellationToken,
+    read_position: Arc<AtomicU64>,
     task: Option<JoinHandle<Result<()>>>,
 }
 impl Bridge {
@@ -132,22 +159,24 @@ impl Bridge {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let path = format!("/{}", uuid::Uuid::new_v4());
-        let url = format!("http://{address}{path}");
+        let url: Arc<str> = format!("http://{address}{path}").into();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        let read_position = Arc::new(AtomicU64::new(0));
+        let position_for_task = Arc::clone(&read_position);
         let task = tokio::spawn(async move {
             let mut requests = JoinSet::new();
             loop {
                 tokio::select! {biased;
                                 ()=token.cancelled()=>break,
                                 result=requests.join_next(),if !requests.is_empty()=>{if let Some(Err(_))=result{return Err(Error::Task);}},
-                                accepted=listener.accept()=>{let (socket,_)=accepted?;if requests.len()>=config.connections{drop(socket);continue;}let source=source.clone();let path=path.clone();let token=token.child_token();let header=config.header_bytes;let chunk=config.chunk_bytes;let timeout=config.timeout;
+                                accepted=listener.accept()=>{let (socket,_)=accepted?;if requests.len()>=config.connections{drop(socket);continue;}let source=source.clone();let path=path.clone();let token=token.child_token();let header=config.header_bytes;let chunk=config.chunk_bytes;let timeout=config.timeout;let read_pos=Arc::clone(&position_for_task);
                                     requests.spawn(async move {
                     let _ = tokio::select! {
                         biased;
                         () = token.cancelled() => Err(Error::Cancelled),
                         result = serve(
-                            socket, source, &path, header, chunk, timeout
+                            socket, source, &path, header, chunk, timeout, read_pos
                         ) => result,
                     };
                 });
@@ -162,12 +191,24 @@ impl Bridge {
         Ok(Self {
             url,
             cancel,
+            read_position,
             task: Some(task),
         })
     }
     /// Capability URL, never log publicly.
     pub fn url(&self) -> &str {
         &self.url
+    }
+    /// Typed capability handle bound to this bridge's lifecycle.
+    pub fn endpoint(&self) -> BridgeEndpoint {
+        BridgeEndpoint {
+            url: Arc::clone(&self.url),
+            cancel: self.cancel.clone(),
+        }
+    }
+    /// Most recent byte offset delivered by an active `GET` request on this bridge.
+    pub fn read_position(&self) -> u64 {
+        self.read_position.load(Ordering::Relaxed)
     }
     /// Close listening and active sockets, then join all request workers.
     pub async fn shutdown(mut self) -> Result<()> {
@@ -248,6 +289,7 @@ async fn serve(
     max_header: usize,
     chunk: usize,
     timeout: Duration,
+    read_position: Arc<AtomicU64>,
 ) -> Result<()> {
     let header_deadline = tokio::time::Instant::now()
         .checked_add(timeout)
@@ -376,6 +418,8 @@ async fn serve(
     };
     respond(timeout, &mut socket,status,&format!("Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {count}\r\n{extra}")).await?;
     if let Some(reader) = reader.as_mut() {
+        let mut cursor = start;
+        read_position.store(cursor, Ordering::Relaxed);
         let mut remaining = count;
         let mut buffer = vec![0; chunk];
         while remaining > 0 {
@@ -403,6 +447,8 @@ async fn serve(
 
                 written += sent;
             }
+            cursor = cursor.saturating_add(count as u64);
+            read_position.store(cursor, Ordering::Relaxed);
             remaining -= count as u64;
         }
     }
@@ -657,5 +703,37 @@ mod tests {
         })
         .await
         .expect("slow header test deadline");
+    }
+
+    #[tokio::test]
+    async fn bridge_tracks_active_read_position_and_endpoint_lifecycle() {
+        let bridge = Bridge::start(
+            Arc::new(DelayedSource {
+                data: (0..256).map(|i| (i % 251) as u8).collect(),
+                delay: Duration::ZERO,
+            }),
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        let endpoint = bridge.endpoint();
+        assert!(endpoint.is_active());
+        assert_eq!(bridge.read_position(), 0);
+
+        let (mut socket, path) = connect_bridge(&bridge).await;
+        socket
+            .write_all(
+                format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=64-127\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+        assert_eq!(bridge.read_position(), 128);
+
+        bridge.shutdown().await.unwrap();
+        assert!(!endpoint.is_active());
     }
 }

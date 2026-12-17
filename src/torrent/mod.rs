@@ -623,11 +623,15 @@ impl Torrent {
     /// Snapshot of live swarm and storage telemetry for the given file index.
     pub fn telemetry(&self, file_index: usize) -> TorrentTelemetry {
         let stats = self.handle.stats();
-        let file_retained = stats
-            .file_progress
-            .get(file_index)
-            .copied()
-            .unwrap_or(stats.progress_bytes);
+        let file_retained = if self.progressive.is_some() {
+            self.retained_bytes()
+        } else {
+            stats
+                .file_progress
+                .get(file_index)
+                .copied()
+                .unwrap_or(stats.progress_bytes)
+        };
         let (live_peers, download_bytes_per_second, fetched_bytes, checked_bytes) =
             match stats.live.as_ref() {
                 Some(live) => (
