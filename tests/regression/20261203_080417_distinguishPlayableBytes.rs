@@ -6,9 +6,13 @@
 //! Reproduction blocker: there was no previous StreamForge implementation to run
 //! red. The UNLICENSED reference was inspected but not copied/executed. This is an
 //! independent deterministic contract test, not a claim of fixing that application.
+use std::sync::Arc;
 use streamforge_rs::{
     CancellationToken, Reader,
-    torrent::{Config, Engine},
+    torrent::{
+        Config, Engine,
+        policy::{Destination, NetworkPolicy, Traffic},
+    },
 };
 use tokio::io::AsyncReadExt;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -19,7 +23,12 @@ async fn playable_interval_depends_on_reader_position() {
     tokio::fs::write(&path, &payload).await.unwrap();
     let bytes = super::fixture::metadata(&path).await;
     let (seed, address) = super::fixture::seed(dir.path(), bytes.clone()).await;
-    let engine = Engine::new(Config::default()).unwrap();
+    let policy =
+        Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
+    let engine = Engine::new(Config::default())
+        .unwrap()
+        .with_destination_policy(policy)
+        .unwrap();
     let torrent = engine
         .open_bytes(bytes, vec![address], &CancellationToken::new())
         .await

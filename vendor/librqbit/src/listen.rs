@@ -80,10 +80,24 @@ impl ListenerOptions {
         parent_span: Option<tracing::Id>,
         cancellation_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        network_policy: Option<Arc<streamforge_librqbit_core::network_policy::NetworkPolicy>>,
     ) -> anyhow::Result<ListenResult> {
         let mut utp_opts = self.utp_opts.take().unwrap_or_default();
         utp_opts.cancellation_token = cancellation_token.clone();
         utp_opts.parent_span = parent_span;
+        if let Some(policy) = network_policy {
+            #[derive(Debug)]
+            struct Authorizer(Arc<streamforge_librqbit_core::network_policy::NetworkPolicy>);
+            impl librqbit_utp::DestinationAuthorizer for Authorizer {
+                fn authorize(&self, address: SocketAddr) -> std::io::Result<()> {
+                    self.0.authorize(
+                        address,
+                        streamforge_librqbit_core::network_policy::Traffic::PeerUtp,
+                    )
+                }
+            }
+            utp_opts.destination_authorizer = Some(Arc::new(Authorizer(policy)));
+        }
         utp_opts.dont_wait_for_lastack = true;
 
         let mut listen_addr = if self.ipv4_only {

@@ -8,6 +8,7 @@ use streamforge_rs::core::{CancellationToken, Reader};
 use streamforge_rs::torrent::{
     Config, Engine,
     http::{Bridge, Config as HttpConfig, TorrentFile},
+    policy::{Destination, NetworkPolicy, Traffic},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 async fn request(url: &str, method: &str, range: Option<&str>) -> Vec<u8> {
@@ -80,11 +81,15 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
             .unwrap();
         handle.wait_until_initialized().await.unwrap();
         assert_eq!(handle.stats().progress_bytes, payload.len() as u64);
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new(Config {
             memory_bytes: 128 * 1024,
             sessions: 1,
             ..Config::default()
         })
+        .unwrap()
+        .with_destination_policy(policy.clone())
         .unwrap();
         let token = CancellationToken::new();
         let torrent = Arc::new(
@@ -141,6 +146,8 @@ async fn seeded_bytes_seek_ranges_quota_and_cleanup() {
             memory_bytes: 1,
             ..Config::default()
         })
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
         assert!(
             small
@@ -222,6 +229,8 @@ async fn progressive_engine_opens_payload_larger_than_cache() {
 
         handle.wait_until_initialized().await.unwrap();
 
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new_progressive(
             Config {
                 memory_bytes: CACHE,
@@ -234,6 +243,8 @@ async fn progressive_engine_opens_payload_larger_than_cache() {
                 max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
 
         let token = CancellationToken::new();
@@ -414,6 +425,8 @@ async fn progressive_http_bridge_streams_beyond_cache() {
 
         handle.wait_until_initialized().await.unwrap();
 
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new_progressive(
             Config {
                 memory_bytes: CACHE,
@@ -426,6 +439,8 @@ async fn progressive_http_bridge_streams_beyond_cache() {
                 max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
 
         let token = CancellationToken::new();
@@ -676,6 +691,8 @@ async fn progressive_torrent_decodes_pcm_through_ffmpeg() {
 
         handle.wait_until_initialized().await.unwrap();
 
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new_progressive(
             Config {
                 memory_bytes: CACHE,
@@ -688,6 +705,8 @@ async fn progressive_torrent_decodes_pcm_through_ffmpeg() {
                 max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
 
         let token = CancellationToken::new();
@@ -932,6 +951,8 @@ async fn progressive_torrent_emits_vp8_and_opus_rtp() {
 
         handle.wait_until_initialized().await.unwrap();
 
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new_progressive(
             Config {
                 memory_bytes: CACHE,
@@ -944,6 +965,8 @@ async fn progressive_torrent_emits_vp8_and_opus_rtp() {
                 max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
 
         let token = CancellationToken::new();
@@ -1187,6 +1210,8 @@ async fn progressive_torrent_streams_continuous_pcm() {
 
         handle.wait_until_initialized().await.unwrap();
 
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(address, Traffic::PeerTcp)]).unwrap());
         let engine = Engine::new_progressive(
             Config {
                 memory_bytes: CACHE,
@@ -1199,6 +1224,8 @@ async fn progressive_torrent_streams_continuous_pcm() {
                 max_inflight_pieces: std::num::NonZeroUsize::new(1).unwrap(),
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
 
         let token = CancellationToken::new();

@@ -13,6 +13,7 @@ use streamforge_rs::{
         Config as TorrentConfig, Engine,
         dht::{Config, Contacts, NodePolicy},
         dht_store::{FileStore, Limits, MemoryStore, Snapshot, Store},
+        policy::{Destination, NetworkPolicy, Traffic},
     },
 };
 use tokio::{net::UdpSocket, task::JoinHandle};
@@ -78,10 +79,14 @@ async fn real_dht_contacts_survive_file_restart_without_public_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("bootstrap.state");
         let store = Arc::new(FileStore::new(&file, Limits::default()).unwrap());
+        let policy =
+            Arc::new(NetworkPolicy::pinned([Destination::new(node, Traffic::Dht)]).unwrap());
         let engine = Engine::new(TorrentConfig {
             public_discovery: true,
             ..Default::default()
         })
+        .unwrap()
+        .with_destination_policy(policy.clone())
         .unwrap()
         .with_dht_contacts(contacts(store.clone(), node, true))
         .unwrap();
@@ -108,6 +113,8 @@ async fn real_dht_contacts_survive_file_restart_without_public_fallback() {
             public_discovery: true,
             ..Default::default()
         })
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap()
         .with_dht_contacts(contacts(store, node, false))
         .unwrap();
@@ -155,10 +162,13 @@ async fn cancelled_shutdown_requests_stop_and_does_not_replace_checkpoint() {
     let token = CancellationToken::new();
     let original = Snapshot { nodes: vec![node] };
     store.save(&original, &token).await.unwrap();
+    let policy = Arc::new(NetworkPolicy::pinned([Destination::new(node, Traffic::Dht)]).unwrap());
     let engine = Engine::new(TorrentConfig {
         public_discovery: true,
         ..Default::default()
     })
+    .unwrap()
+    .with_destination_policy(policy)
     .unwrap()
     .with_dht_contacts(contacts(store.clone(), node, true))
     .unwrap();

@@ -11,8 +11,8 @@
 
 [package]
 edition = "2024"
-name = "librqbit"
-version = "9.1.0"
+name = "streamforge-librqbit"
+version = "9.1.1"
 authors = ["Igor Katson <igor.katson@gmail.com>"]
 build = "build.rs"
 autolib = false
@@ -20,11 +20,12 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "The main library used by rqbit torrent client. The binary is just a small wrapper on top of it."
-documentation = "https://docs.rs/librqbit"
+description = "Internal infrastructure component of streamforge-rs. Not intended for standalone use."
+documentation = "https://docs.rs/streamforge-librqbit"
 readme = "README.md"
 license = "Apache-2.0"
-repository = "https://github.com/ikatson/rqbit"
+repository = "https://github.com/PacLeonardo97/streamforge"
+exclude = ["Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock", ".DS_Store"]
 resolver = "2"
 
 [features]
@@ -158,9 +159,10 @@ optional = true
 version = "6"
 
 [dependencies.dht]
-version = "9.1.0"
+version = "=9.1.1"
+path = "../librqbit-dht"
 default-features = false
-package = "librqbit-dht"
+package = "streamforge-librqbit-dht"
 
 [dependencies.futures]
 version = "0.3"
@@ -188,6 +190,10 @@ version = "0.15"
 version = "9.1.0"
 default-features = false
 
+[dependencies.streamforge-librqbit-core]
+version = "=9.1.1"
+path = "../librqbit-core"
+
 [dependencies.librqbit-dualstack-sockets]
 version = "0.7"
 features = ["axum"]
@@ -200,8 +206,10 @@ default-features = false
 version = "9.1.0"
 
 [dependencies.librqbit-utp]
-version = "0.7"
+version = "=0.7.1"
+path = "../librqbit-utp"
 features = ["export-metrics"]
+package = "streamforge-librqbit-utp"
 
 [dependencies.lru]
 version = "0.18"
@@ -334,9 +342,10 @@ optional = true
 default-features = false
 
 [dependencies.tracker_comms]
-version = "9.1.0"
+version = "=9.1.1"
+path = "../librqbit-tracker-comms"
 default-features = false
-package = "librqbit-tracker-comms"
+package = "streamforge-librqbit-tracker-comms"
 
 [dependencies.upnp-serve]
 version = "9.1.0"
@@ -387,6 +396,3 @@ features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ]
-
-[patch.crates-io]
-librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }

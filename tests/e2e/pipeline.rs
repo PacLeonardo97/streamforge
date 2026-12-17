@@ -16,6 +16,7 @@ use streamforge_rs::{
     torrent::{
         Config as TorrentConfig, Engine, ProgressiveConfig,
         http::{Bridge, Config as BridgeConfig, TorrentFile},
+        policy::{Destination, NetworkPolicy, Traffic},
     },
     webrtc::{Config as PeerConfig, Publisher, pipeline},
 };
@@ -159,7 +160,13 @@ async fn generated_media_reaches_local_receiver_and_shuts_down() {
         seeded.wait_until_initialized().await.unwrap();
 
         let cancel = CancellationToken::new();
-        let engine = Engine::new(TorrentConfig::default()).unwrap();
+        let policy = Arc::new(
+            NetworkPolicy::pinned([Destination::new(seed_address, Traffic::PeerTcp)]).unwrap(),
+        );
+        let engine = Engine::new(TorrentConfig::default())
+            .unwrap()
+            .with_destination_policy(policy)
+            .unwrap();
         let torrent = Arc::new(
             engine
                 .open_bytes(metadata.to_vec(), vec![seed_address], &cancel)
@@ -442,6 +449,9 @@ async fn progressive_torrent_reaches_local_webrtc_receiver() {
         seeded.wait_until_initialized().await.unwrap();
 
         let cancel = CancellationToken::new();
+        let policy = Arc::new(
+            NetworkPolicy::pinned([Destination::new(seed_address, Traffic::PeerTcp)]).unwrap(),
+        );
         let engine = Engine::new_progressive(
             TorrentConfig {
                 memory_bytes: CACHE,
@@ -454,6 +464,8 @@ async fn progressive_torrent_reaches_local_webrtc_receiver() {
                 ..ProgressiveConfig::default()
             },
         )
+        .unwrap()
+        .with_destination_policy(policy)
         .unwrap();
         let torrent = Arc::new(
             engine

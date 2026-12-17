@@ -3,6 +3,13 @@
 //! Progressive mode downloads pieces requested by active reader windows.
 //! No media files are written to disk. Logical allocation accounting is not RSS.
 pub mod cache;
+/// Shared immutable destination policy and controlled DNS resolver contracts.
+pub mod policy {
+    pub use streamforge_librqbit_core::network_policy::{
+        Destination, NetworkPolicy, ResolveFuture, Resolver, Traffic,
+    };
+}
+
 /// Explicit bootstrap-contact checkpoint configuration.
 pub mod dht;
 /// Bounded in-memory/file stores for optional public DHT contacts.
@@ -248,6 +255,7 @@ pub struct EngineResources {
 /// A bounded session factory with shared logical storage and reader counters.
 pub struct Engine {
     config: Config,
+    network_policy: Arc<policy::NetworkPolicy>,
     reader_counters: Arc<read_metrics::Counters>,
     budget: Budget,
     slots: Arc<Semaphore>,
@@ -266,6 +274,36 @@ pub struct File {
     /// Absolute offset within the torrent payload.
     pub offset: u64,
 }
+/// Coarse backend lifecycle state of a live torrent session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SwarmState {
+    /// Resolving metadata or initializing storage.
+    Initializing,
+    /// Active peer swarm session.
+    Live,
+    /// Session is paused.
+    Paused,
+    /// Backend reported a fatal or transient error.
+    Error,
+}
+
+/// Live swarm and storage telemetry snapshot for a running torrent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TorrentTelemetry {
+    /// Connected live peer count.
+    pub live_peers: u32,
+    /// Current download rate in bytes per second.
+    pub download_bytes_per_second: u64,
+    /// Total bytes fetched from peers (including unchecked).
+    pub fetched_bytes: u64,
+    /// Verified bytes downloaded and hash-checked.
+    pub checked_bytes: u64,
+    /// Verified bytes currently retained for the requested file (or torrent).
+    pub retained_bytes: u64,
+    /// Current backend lifecycle state.
+    pub state: Option<SwarmState>,
+}
+
 /// Owns one librqbit session. Explicit shutdown stops peers and releases storage.
 /// Drop requests cancellation; call shutdown to await cleanup.
 pub struct Torrent {
@@ -273,6 +311,7 @@ pub struct Torrent {
     reader_counters: Arc<read_metrics::Counters>,
     handle: Arc<ManagedTorrent>,
     cancel: CancellationToken,
+    name: Option<String>,
     files: Vec<File>,
     state: Arc<Mutex<Option<Arc<storage::Data>>>>,
     progressive_state: Arc<Mutex<Option<Arc<storage_adapter::Data>>>>,
@@ -298,6 +337,7 @@ impl Engine {
             return Err(Error::Invalid("torrent limits must be positive".into()));
         }
         Ok(Self {
+            network_policy: Arc::new(policy::NetworkPolicy::default()),
             reader_counters: Arc::new(read_metrics::Counters::default()),
             budget: Budget::new("torrent RAM", config.memory_bytes),
             slots: Arc::new(Semaphore::new(config.sessions)),
@@ -305,6 +345,18 @@ impl Engine {
             progressive: None,
             dht_contacts: None,
         })
+    }
+    /// Configure a finite destination policy before starting sessions.
+    /// Defaults to public unicast only. Local fixtures must explicitly pin each
+    /// numeric endpoint, port and transport; policy is shared by all I/O paths.
+    pub fn with_destination_policy(mut self, policy: Arc<policy::NetworkPolicy>) -> Result<Self> {
+        if self.slots.available_permits() != self.config.sessions {
+            return Err(Error::Invalid(
+                "cannot replace policy with active sessions".into(),
+            ));
+        }
+        self.network_policy = policy;
+        Ok(self)
     }
     /// Attach optional bootstrap-contact persistence. Public discovery must already
     /// be explicitly enabled. Private metadata is rejected before session startup.
@@ -412,6 +464,11 @@ impl Engine {
         if peers.len() > self.config.peers {
             return Err(Error::Exhausted("initial peers"));
         }
+        for peer in &peers {
+            self.network_policy
+                .authorize(*peer, policy::Traffic::PeerTcp)
+                .map_err(|_| Error::Invalid("initial peer denied by destination policy".into()))?;
+        }
         let slot = self
             .slots
             .clone()
@@ -448,6 +505,7 @@ impl Engine {
                 Session::new_with_opts(
                     std::env::temp_dir(),
                     SessionOptions {
+                        network_policy: Some(self.network_policy.clone()),
                         dht: self.config.public_discovery.then_some(DhtSessionConfig {
                             bootstrap_addrs: bootstrap,
                             port: None,
@@ -491,40 +549,52 @@ impl Engine {
             .into_handle()
             .ok_or(Error::Task)?;
             upstream(handle.wait_until_initialized().await)?;
-            let files = upstream(handle.with_metadata(|meta| -> Result<Vec<File>> {
-                if meta.torrent_bytes.len() > self.config.metadata_bytes {
-                    return Err(Error::Exhausted("torrent metadata"));
-                }
-                if self.config.public_discovery && meta.info.info().private {
-                    return Err(Error::Invalid(
-                        "private torrent cannot use public discovery".into(),
-                    ));
-                }
-                meta.file_infos
-                    .iter()
-                    .enumerate()
-                    .map(|(index, f)| {
-                        if !safe_path(&f.relative_filename.to_string_lossy()) {
-                            return Err(Error::Invalid("unsafe torrent path".into()));
-                        }
-                        Ok(File {
-                            index,
-                            path: f.relative_filename.clone(),
-                            length: f.len,
-                            offset: f.offset_in_torrent,
+            let (name, files) = upstream(handle.with_metadata(
+                |meta| -> Result<(Option<String>, Vec<File>)> {
+                    if meta.torrent_bytes.len() > self.config.metadata_bytes {
+                        return Err(Error::Exhausted("torrent metadata"));
+                    }
+                    if self.config.public_discovery && meta.info.info().private {
+                        return Err(Error::Invalid(
+                            "private torrent cannot use public discovery".into(),
+                        ));
+                    }
+                    let display_name = meta
+                        .info
+                        .name()
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let files = meta
+                        .file_infos
+                        .iter()
+                        .enumerate()
+                        .map(|(index, f)| {
+                            if !safe_path(&f.relative_filename.to_string_lossy()) {
+                                return Err(Error::Invalid("unsafe torrent path".into()));
+                            }
+                            Ok(File {
+                                index,
+                                path: f.relative_filename.clone(),
+                                length: f.len,
+                                offset: f.offset_in_torrent,
+                            })
                         })
-                    })
-                    .collect()
-            }))??;
-            Ok((handle, files))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((display_name, files))
+                },
+            ))??;
+            Ok((handle, name, files))
         })
         .await;
         match result {
-            Ok((handle, files)) => Ok(Torrent {
+            Ok((handle, name, files)) => Ok(Torrent {
                 session,
                 reader_counters: self.reader_counters.clone(),
                 handle,
                 cancel,
+                name,
                 files,
                 state,
                 progressive_state,
@@ -542,9 +612,50 @@ impl Engine {
     }
 }
 impl Torrent {
+    /// Metadata-derived display name when present and non-empty.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
     /// Metadata-derived file list, independent of media extensions.
     pub fn files(&self) -> &[File] {
         &self.files
+    }
+    /// Snapshot of live swarm and storage telemetry for the given file index.
+    pub fn telemetry(&self, file_index: usize) -> TorrentTelemetry {
+        let stats = self.handle.stats();
+        let file_retained = if self.progressive.is_some() {
+            self.retained_bytes()
+        } else {
+            stats
+                .file_progress
+                .get(file_index)
+                .copied()
+                .unwrap_or(stats.progress_bytes)
+        };
+        let (live_peers, download_bytes_per_second, fetched_bytes, checked_bytes) =
+            match stats.live.as_ref() {
+                Some(live) => (
+                    live.snapshot.peer_stats.live,
+                    live.download_speed.as_bytes(),
+                    live.snapshot.fetched_bytes,
+                    live.snapshot.downloaded_and_checked_bytes,
+                ),
+                None => (0, 0, stats.progress_bytes, stats.progress_bytes),
+            };
+        let state = Some(match stats.state {
+            librqbit::TorrentStatsState::Initializing { .. } => SwarmState::Initializing,
+            librqbit::TorrentStatsState::Live => SwarmState::Live,
+            librqbit::TorrentStatsState::Paused => SwarmState::Paused,
+            librqbit::TorrentStatsState::Error => SwarmState::Error,
+        });
+        TorrentTelemetry {
+            live_peers,
+            download_bytes_per_second,
+            fetched_bytes,
+            checked_bytes,
+            retained_bytes: file_retained,
+            state,
+        }
     }
     /// Open an independent seekable reader. librqbit prioritizes its active read
     /// window. Cancellation controls startup; reads observe session cancellation.
@@ -647,6 +758,99 @@ impl Torrent {
 impl Drop for Torrent {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// Deterministic loopback-only local seeder for consumer integration tests.
+/// Disables DHT, trackers and local service discovery; binds an ephemeral
+/// `127.0.0.1` listener and never touches the public network.
+pub struct LocalSeed {
+    session: Arc<Session>,
+    address: SocketAddr,
+    magnet: String,
+    metadata: Vec<u8>,
+}
+
+impl LocalSeed {
+    /// Create torrent metainfo for `path` and start a loopback-only seeder.
+    pub async fn start(path: &std::path::Path, piece_length: Option<u32>) -> Result<Self> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| Error::Invalid("seed path must have a parent directory".into()))?;
+        let created = upstream(
+            librqbit::create_torrent(
+                path,
+                librqbit::CreateTorrentOptions {
+                    piece_length,
+                    ..Default::default()
+                },
+                &librqbit::spawn_utils::BlockingSpawner::new(1),
+            )
+            .await,
+        )?;
+        let metadata = upstream(created.as_bytes())?.to_vec();
+        let magnet = format!("magnet:?xt=urn:btih:{}", created.info_hash().as_string());
+        let session = upstream(
+            Session::new_with_opts(
+                dir.to_owned(),
+                SessionOptions {
+                    dht: None,
+                    disable_trackers: true,
+                    disable_local_service_discovery: true,
+                    disable_upload: false,
+                    listen: Some(librqbit::ListenerOptions {
+                        listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                        ipv4_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await,
+        )?;
+        let address = session
+            .listen_addr()
+            .ok_or_else(|| Error::Provider("local seed listener unavailable".into()))?;
+        let handle = upstream(
+            session
+                .add_torrent(
+                    AddTorrent::from_bytes(metadata.clone()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await,
+        )?
+        .into_handle()
+        .ok_or(Error::Task)?;
+        upstream(handle.wait_until_initialized().await)?;
+        Ok(Self {
+            session,
+            address,
+            magnet,
+            metadata,
+        })
+    }
+
+    /// Ephemeral loopback TCP listen address of the local seeder.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Canonical magnet URI for the seeded metainfo.
+    pub fn magnet(&self) -> &str {
+        &self.magnet
+    }
+
+    /// Raw bencoded `.torrent` metainfo bytes.
+    pub fn metadata(&self) -> &[u8] {
+        &self.metadata
+    }
+
+    /// Stop the local seeder session and release its listener.
+    pub async fn stop(self) {
+        self.session.stop().await;
     }
 }
 #[cfg(test)]

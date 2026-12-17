@@ -23,7 +23,7 @@ path = "src/lib.rs"
 [features]
 default = []
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util", "tokio/net", "tokio-util/io"]
-torrent = ["dep:librqbit", "dep:librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
+torrent = ["dep:librqbit", "dep:librqbit-core", "dep:streamforge-librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
 ffmpeg = ["dep:serde", "dep:serde_json", "dep:tempfile", "tokio/process"]
 rtp = ["tokio/net"]
 webrtc = ["dep:webrtc-backend", "dep:rtc", "dep:async-trait", "dep:rand", "dep:bytes", "dep:rustls"]
@@ -38,8 +38,9 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-n
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "=0.7.1", optional = true }
 futures-util = { version = "0.3", optional = true }
-librqbit = { package = "streamforge-librqbit", version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
+librqbit = { package = "streamforge-librqbit", version = "=9.1.1", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
 librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"], optional = true }
+streamforge-librqbit-core = { version = "=9.1.1", optional = true }
 anyhow = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -188,3 +189,5 @@ required-features = ["rtp"]
 name = "rtp_reader"
 path = "tests/integration/rtp_reader.rs"
 required-features = ["ffmpeg", "rtp"]
+
+

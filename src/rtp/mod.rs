@@ -88,6 +88,7 @@ pub enum Codec {
 pub struct Continuity {
     codec: Codec,
     step: u32,
+    initial_offset: u32,
     next_sequence: Option<u16>,
     ssrc: Option<u32>,
     last_output: Option<u32>,
@@ -106,6 +107,7 @@ impl Continuity {
         Ok(Self {
             codec,
             step: segment_step,
+            initial_offset: 0,
             next_sequence: None,
             ssrc: None,
             last_output: None,
@@ -114,6 +116,12 @@ impl Continuity {
             picture: None,
             picture_timestamp: None,
         })
+    }
+    /// Add a constant wraparound timestamp offset to every rewritten packet.
+    /// Useful for consumers whose historical wire contract offsets the first frame.
+    pub fn with_initial_timestamp_offset(mut self, offset: u32) -> Self {
+        self.initial_offset = offset;
+        self
     }
     /// Begin a replacement encoder segment without resetting output identity.
     pub fn segment(&mut self) {
@@ -167,7 +175,7 @@ impl Continuity {
             self.picture_timestamp = Some(timestamp);
         }
         bytes[2..4].copy_from_slice(&output_seq.to_be_bytes());
-        bytes[4..8].copy_from_slice(&output.to_be_bytes());
+        bytes[4..8].copy_from_slice(&output.wrapping_add(self.initial_offset).to_be_bytes());
         bytes[8..12].copy_from_slice(&output_ssrc.to_be_bytes());
         Ok(())
     }

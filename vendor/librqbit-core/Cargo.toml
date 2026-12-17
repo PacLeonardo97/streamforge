@@ -1,0 +1,19 @@
+[package]
+edition = "2024"
+name = "streamforge-librqbit-core"
+version = "9.1.1"
+description = "Internal infrastructure component of streamforge-rs. Not intended for standalone use."
+documentation = "https://docs.rs/streamforge-librqbit-core"
+readme = "README.md"
+license = "Apache-2.0"
+repository = "https://github.com/PacLeonardo97/streamforge"
+exclude = ["Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock", ".DS_Store"]
+resolver = "2"
+
+[lib]
+name = "streamforge_librqbit_core"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "time"] }
+tokio-util = "0.7"

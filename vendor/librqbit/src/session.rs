@@ -10,6 +10,7 @@ use std::{
     },
     time::Duration,
 };
+use streamforge_librqbit_core::network_policy::NetworkPolicy;
 
 use crate::{
     ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared,
@@ -118,6 +119,7 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    tracker_network: Option<tracker_comms::TrackerNetwork>,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -430,6 +432,8 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    /// Shared destination guard; consumers must pass this through every transport.
+    pub network_policy: Option<Arc<NetworkPolicy>>,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -498,6 +502,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            network_policy: None,
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             disable_trackers: false,
@@ -584,6 +589,11 @@ impl Session {
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
+            if opts.network_policy.is_some() && (
+                !opts.disable_local_service_discovery || opts.blocklist_url.is_some() || opts.allowlist_url.is_some()
+                || opts.connect.as_ref().and_then(|c|c.proxy_url.as_ref()).is_some()
+                || opts.listen.as_ref().is_some_and(|l|l.enable_upnp_port_forwarding)
+            ) { bail!("destination policy requires controlled discovery, list inputs and transport configuration"); }
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -609,6 +619,7 @@ impl Session {
                             opts.root_span.as_ref().and_then(|s| s.id()),
                             token.child_token(),
                             bind_device.as_ref(),
+                            opts.network_policy.clone(),
                         )
                         .await
                         .context("error starting listeners")?,
@@ -619,19 +630,21 @@ impl Session {
 
             let dht = if let Some(dht_config) = opts.dht.take() {
                 let dht = if let Some(persistence_config) = dht_config.persistence {
-                    PersistentDht::create(
+                    PersistentDht::create_with_policy(
                         persistence_config,
                         dht_config.port,
                         opts.ipv4_only,
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
+                        opts.network_policy.clone(),
                     )
                     .await
                     .context("error initializing persistent DHT")?
                 } else {
                     let listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
                     DhtBuilder::with_config(DhtConfig {
+                            network_policy: opts.network_policy.clone(),
                         bootstrap_addrs: dht_config.bootstrap_addrs,
                         cancellation_token: Some(token.child_token()),
                         bind_device: bind_device.as_ref(),
@@ -745,6 +758,7 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
+                    network_policy: opts.network_policy.clone(),
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -772,7 +786,19 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
+            let tracker_network = opts.network_policy.as_ref().map(|policy| {
+                let client_name = client_name_and_version.clone();
+                let device_name = opts.bind_device_name.clone();
+                tracker_comms::TrackerNetwork::new(policy.clone(), token.clone(), Arc::new(move || {
+                    let builder = reqwest::Client::builder().user_agent(client_name.clone());
+                    #[cfg(not(windows))]
+                    let builder = if let Some(device)=device_name.as_ref() { builder.interface(device) } else { builder };
+                    #[cfg(windows)]
+                    let _ = &device_name;
+                    builder
+                }))
+            });
+            let udp_tracker_client = UdpTrackerClient::new_with_policy(token.clone(), bind_device.as_ref(), opts.network_policy.clone())
                 .await
                 .context("error creating UDP tracker client")?;
 
@@ -807,6 +833,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                tracker_network,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -922,6 +949,14 @@ impl Session {
         mut reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+        if let Some(network) = &self.tracker_network {
+            let traffic = match kind {
+                ConnectionKind::Tcp => streamforge_librqbit_core::network_policy::Traffic::PeerTcp,
+                ConnectionKind::Utp => streamforge_librqbit_core::network_policy::Traffic::PeerUtp,
+                ConnectionKind::Socks => bail!("uncontrolled incoming proxy rejected"),
+            };
+            network.policy.authorize(addr, traffic)?;
+        }
         let rwtimeout = self
             .peer_opts
             .read_write_timeout
@@ -1141,7 +1176,15 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url).await?
+                            match &self.tracker_network {
+                                Some(network) => {
+                                    let url = url::Url::parse(&url).map_err(|_| {
+                                        anyhow::anyhow!("invalid torrent metadata URL")
+                                    })?;
+                                    torrent_from_bytes(Bytes::from(network.get(url).await?))?
+                                }
+                                None => torrent_from_url(&self.reqwest_client, &url).await?,
+                            }
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1590,7 +1633,7 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
+        let tracker_rx = TrackerComms::start_with_network(
             info_hash,
             self.peer_id,
             trackers.into_iter().collect(),
@@ -1599,6 +1642,7 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
+            self.tracker_network.clone(),
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {

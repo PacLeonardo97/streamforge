@@ -394,3 +394,281 @@ fn deterministic_packet_duration_mutation_smoke() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_gain_opus_stream_delivers_packets_and_reaps_children_on_cancel() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use streamforge_rs::ffmpeg::{
+        Config as MediaConfig, Ffmpeg,
+        opus_stream::{Config as OpusConfig, FrameDuration},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    // Generate 0.6s 48 kHz stereo PCM WAV fixture via real FFmpeg.
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.6",
+            "-ac",
+            "2",
+            "-y",
+        ])
+        .arg(&wav)
+        .status()
+        .await
+        .expect("ffmpeg required");
+    assert!(status.success());
+
+    let api = Ffmpeg::new(MediaConfig {
+        timeout: Duration::from_secs(10),
+        processes: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gain_bits = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+    let gain_reader = Arc::clone(&gain_bits);
+    let gain_fn = Arc::new(move || f32::from_bits(gain_reader.load(Ordering::Relaxed)));
+
+    let token = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let enc_task = tokio::spawn({
+        let api = api.clone();
+        let wav = wav.clone();
+        let token = token.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                gain_fn,
+                &tx,
+                &token,
+            )
+            .await
+        }
+    });
+
+    let mut received = 0usize;
+    while let Some(pkt) = rx.recv().await {
+        assert!(!pkt.data.is_empty());
+        received += 1;
+        if received == 5 {
+            gain_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+    let stats = enc_task.await.unwrap().unwrap();
+    assert!(received >= 20, "expected >= 20 20ms frames, got {received}");
+    assert_eq!(stats.packets, received as u64);
+    assert_eq!(api.resources().owned_child_handles, 0);
+
+    // Verify cancellation mid-stream cleanly stops and reaps both FFmpeg children.
+    let cancel = CancellationToken::new();
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+    let cancel_task = tokio::spawn({
+        let api = api.clone();
+        let cancel = cancel.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                Arc::new(|| 1.0),
+                &tx2,
+                &cancel,
+            )
+            .await
+        }
+    });
+    assert!(rx2.recv().await.is_some());
+    cancel.cancel();
+    drop(rx2);
+    let res = tokio::time::timeout(Duration::from_secs(5), cancel_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(res, Err(Error::Cancelled)));
+    assert_eq!(api.resources().owned_child_handles, 0);
+    assert_eq!(api.resources().admitted_operation_permits, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_gain_propagates_pcm_decoder_and_encoder_failures_after_partial_playback() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use streamforge_rs::ffmpeg::{
+        Config as MediaConfig, Ffmpeg,
+        opus_stream::{Config as OpusConfig, FrameDuration},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.6",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+        ])
+        .arg(&wav)
+        .status()
+        .await
+        .expect("ffmpeg required");
+    assert!(status.success());
+
+    // 1. Wrapper where the PCM decoder emits 15 valid 20ms stereo frames (3840 * 15 bytes)
+    //    and then exits non-zero, while the Opus encoder runs real ffmpeg and exits 0.
+    let failing_decoder = dir.path().join("fail_decoder.sh");
+    tokio::fs::write(
+        &failing_decoder,
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"s16le\" ]; then\n    # Check whether s16le is output (decoder) or input (encoder)\n    :\n  fi\ndone\ncase \"$*\" in\n  *\"-c:a libopus\"*)\n    exec ffmpeg \"$@\"\n    ;;\n  *)\n    # Emit 15 stereo 48kHz 20ms PCM frames (57600 bytes) then fail\n    dd if=/dev/zero bs=3840 count=15 2>/dev/null\n    echo \"simulated decoder failure\" >&2\n    exit 1\n    ;;\nesac\n",
+    )
+    .await
+    .unwrap();
+    let mut perms = tokio::fs::metadata(&failing_decoder)
+        .await
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    tokio::fs::set_permissions(&failing_decoder, perms)
+        .await
+        .unwrap();
+
+    let dec_api = Ffmpeg::new(MediaConfig {
+        ffmpeg: failing_decoder,
+        processes: 2,
+        timeout: Duration::from_secs(10),
+        ..Default::default()
+    })
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let task = tokio::spawn({
+        let api = dec_api.clone();
+        let wav = wav.clone();
+        let cancel = cancel.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                Arc::new(|| 1.0),
+                &tx,
+                &cancel,
+            )
+            .await
+        }
+    });
+    let mut received = 0usize;
+    while rx.recv().await.is_some() {
+        received += 1;
+    }
+    let result = task.await.unwrap();
+    assert!(
+        received > 0,
+        "must have delivered partial packets before decoder failed"
+    );
+    assert!(
+        matches!(result, Err(Error::Provider(_))),
+        "PCM decoder failure after partial playback must propagate as Error::Provider, got: {result:?}"
+    );
+    assert_eq!(dec_api.resources().admitted_operation_permits, 0);
+    assert_eq!(dec_api.resources().owned_child_handles, 0);
+
+    // 2. Wrapper where the Opus encoder emits partial Ogg/Opus packets then exits non-zero.
+    let failing_encoder = dir.path().join("fail_encoder.sh");
+    tokio::fs::write(
+        &failing_encoder,
+        "#!/bin/sh\ncase \"$*\" in\n  *\"-c:a libopus\"*)\n    ffmpeg \"$@\" | head -c 4096\n    echo \"simulated encoder failure\" >&2\n    exit 1\n    ;;\n  *)\n    exec ffmpeg \"$@\"\n    ;;\nesac\n",
+    )
+    .await
+    .unwrap();
+    let mut perms = tokio::fs::metadata(&failing_encoder)
+        .await
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    tokio::fs::set_permissions(&failing_encoder, perms)
+        .await
+        .unwrap();
+
+    let enc_api = Ffmpeg::new(MediaConfig {
+        ffmpeg: failing_encoder,
+        processes: 2,
+        timeout: Duration::from_secs(10),
+        ..Default::default()
+    })
+    .unwrap();
+    let cancel2 = CancellationToken::new();
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+    let task2 = tokio::spawn({
+        let api = enc_api.clone();
+        let cancel = cancel2.clone();
+        async move {
+            api.opus_stream_live_gain(
+                &wav,
+                OpusConfig {
+                    channels: 2,
+                    bit_rate: 64_000,
+                    frame_duration: FrameDuration::Ms20,
+                    threads: 1,
+                    realtime: false,
+                    ..Default::default()
+                },
+                Arc::new(|| 1.0),
+                &tx2,
+                &cancel,
+            )
+            .await
+        }
+    });
+    let mut received2 = 0usize;
+    while rx2.recv().await.is_some() {
+        received2 += 1;
+    }
+    let result2 = task2.await.unwrap();
+    assert!(
+        result2.is_err(),
+        "Opus encoder failure after {received2} partial packets must not look like clean EOF"
+    );
+    assert!(!matches!(result2, Err(Error::Cancelled)));
+    assert_eq!(enc_api.resources().admitted_operation_permits, 0);
+    assert_eq!(enc_api.resources().owned_child_handles, 0);
+}

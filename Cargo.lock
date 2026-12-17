@@ -1771,37 +1771,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "librqbit-dht"
-version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558e74c5bcbb270fc19e1cf0517c26ed132f96c29b43b41f5ec5ce22470393a3"
-dependencies = [
- "anyhow",
- "backon",
- "bytes",
- "chrono",
- "dashmap",
- "futures",
- "indexmap 2.14.2",
- "leaky-bucket",
- "librqbit-bencode",
- "librqbit-buffers",
- "librqbit-clone-to-owned",
- "librqbit-core",
- "librqbit-dualstack-sockets",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "serde",
- "serde_derive",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1867,35 +1836,6 @@ checksum = "4633bfa4c77dd7153be92584947d669a0ff8f61b82bb8bf283ff5f11ddee75be"
 dependencies = [
  "assert_cfg",
  "aws-lc-rs",
-]
-
-[[package]]
-name = "librqbit-tracker-comms"
-version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3753f7f7a0dd00cf9fb088d2ba203c7e4df93028f922b5da5ac42e14cdf9b2e7"
-dependencies = [
- "anyhow",
- "async-stream",
- "backon",
- "byteorder",
- "futures",
- "itertools",
- "librqbit-bencode",
- "librqbit-buffers",
- "librqbit-core",
- "librqbit-dualstack-sockets",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_derive",
- "serde_with",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "urlencoding",
 ]
 
 [[package]]
@@ -3501,9 +3441,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "streamforge-librqbit"
-version = "9.1.0"
+version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e39a98155b37091df7207540c3c3c2fee025ae819f2d0d8328bcd69f7f13c934"
+checksum = "de1c95bbe5e065a981fcbb1dff368c408e591cf39ab0fad60ffe9b7601e33405"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3527,12 +3467,10 @@ dependencies = [
  "librqbit-buffers",
  "librqbit-clone-to-owned",
  "librqbit-core",
- "librqbit-dht",
  "librqbit-dualstack-sockets",
  "librqbit-lsd",
  "librqbit-peer-protocol",
  "librqbit-sha1-wrapper",
- "librqbit-tracker-comms",
  "librqbit-upnp",
  "memmap2",
  "mime_guess",
@@ -3549,6 +3487,9 @@ dependencies = [
  "serde_with",
  "size_format",
  "socket2",
+ "streamforge-librqbit-core",
+ "streamforge-librqbit-dht",
+ "streamforge-librqbit-tracker-comms",
  "streamforge-librqbit-utp",
  "thiserror 2.0.21",
  "tokio",
@@ -3564,10 +3505,82 @@ dependencies = [
 ]
 
 [[package]]
-name = "streamforge-librqbit-utp"
-version = "0.7.0"
+name = "streamforge-librqbit-core"
+version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c23c151398b4b4743c3772c8d627efab715cb75258dccdaa0ac39cc5384be55f"
+checksum = "66e98e853b8756af34d94a893cae66e139860cdc5fc04c0923a5798a2d90aa44"
+dependencies = [
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "streamforge-librqbit-dht"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87cef140758c6df8d54cf3bc9dba6479c037da69e3cbe1c6712e272258d89a71"
+dependencies = [
+ "anyhow",
+ "backon",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "futures",
+ "indexmap 2.14.2",
+ "leaky-bucket",
+ "librqbit-bencode",
+ "librqbit-buffers",
+ "librqbit-clone-to-owned",
+ "librqbit-core",
+ "librqbit-dualstack-sockets",
+ "parking_lot 0.12.5",
+ "rand 0.10.4",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "streamforge-librqbit-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "streamforge-librqbit-tracker-comms"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75c193b5b6c636636c2fab5285a91d02fbee6b498656f8ecfc29357a96dc3655"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "backon",
+ "byteorder",
+ "futures",
+ "itertools",
+ "librqbit-bencode",
+ "librqbit-buffers",
+ "librqbit-core",
+ "librqbit-dualstack-sockets",
+ "parking_lot 0.12.5",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_derive",
+ "serde_with",
+ "streamforge-librqbit-core",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "urlencoding",
+]
+
+[[package]]
+name = "streamforge-librqbit-utp"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7eabdf941f86b65e45a7ed8f5cb844aaff197adec9f80acaff164e13726cf1a5"
 dependencies = [
  "bitvec",
  "dontfrag",
@@ -3603,6 +3616,7 @@ dependencies = [
  "serde",
  "serde_json",
  "streamforge-librqbit",
+ "streamforge-librqbit-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

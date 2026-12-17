@@ -203,36 +203,9 @@ fn usable(address: SocketAddr) -> bool {
 // Conservative contact admission, based on IANA special-purpose registries.
 // Intentionally rejects globally reachable special-purpose exceptions too.
 fn public_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            a > 0
-                && a < 224
-                && a != 10
-                && a != 127
-                && !(a == 100 && (64..=127).contains(&b))
-                && !(a == 169 && b == 254)
-                && !(a == 172 && (16..=31).contains(&b))
-                && !(a == 192
-                    && (b == 168
-                        || (b == 0 && (c == 0 || c == 2))
-                        || (b == 31 && c == 196)
-                        || (b == 52 && c == 193)
-                        || (b == 88 && c == 99)
-                        || (b == 175 && c == 48)))
-                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                && !(a == 203 && b == 0 && c == 113)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            s[0] & 0xe000 == 0x2000
-                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
-                && s[0] != 0x2002
-                && !(s[0] == 0x2620 && s[1] == 0x004f && s[2] == 0x8000)
-                && !(s[0] == 0x3fff && s[1] & 0xf000 == 0)
-        }
-    }
+    streamforge_librqbit_core::network_policy::public_unicast(ip)
 }
+
 #[cfg(test)]
 mod tests {
     use super::super::dht_store::{Limits, MemoryStore};
