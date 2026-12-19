@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-19
+
+- Always combine the four standard public BitTorrent DHT routers (`DEFAULT_BOOTSTRAP_ROUTERS`)
+  with caller-supplied additional DHT contacts (`DhtContact`) and validated persisted store
+  contacts when `public_discovery` is explicitly enabled under `NodePolicy::PublicUnicast`,
+  preventing empty or stale stores from starving public DHT bootstrap while keeping private
+  and `NodePolicy::Pinned` sessions isolated.
+- Add typed `OpenOptions` (`initial_peers`, `trackers`, `metadata_timeout`) and per-stage
+  timeout overrides (`bootstrap_timeout`, `metadata_timeout`, `read_timeout`) on `torrent::Config`,
+  merging additional trackers into magnet resolution as well as `AddTorrentOptions`.
+- Share a single warm public `librqbit::Session` per `Engine` (strictly isolated per
+  `NetworkPolicy` and disabled for private engines), add automatic bounded recovery to the
+  four standard routers, persist responsive (`Good`) DHT nodes without artificially renewing
+  unresponsive contacts, and expose `Engine::dht_metrics()`, `Engine::checkpoint_dht()`,
+  `Engine::shutdown()`, and `Torrent::discovery_metrics()`.
+- Add permanent regression test `20261219_212827_restoreTorrentPeerDiscoveryAndDhtBootstrap.rs`
+  covering public bootstrap preservation, private isolation, local HTTP tracker + explicit peer
+  concurrent discovery, progressive HTTP Range streaming, dead-contact non-renewal, and explicit
+  store error propagation.
+
 ## 0.2.0 - 2026-12-08
 
 - Switch the `torrent` backend dependency to published `streamforge-librqbit = "=9.1.0"`

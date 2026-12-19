@@ -3,8 +3,7 @@
 //! Expected: bounded peer-unreachable events preserve later queries and cleanup;
 //! unrelated I/O failures remain errors. Inject the portable error kind because
 //! native Windows ICMP delivery cannot be reproduced deterministically on macOS.
-#[path = "../fixtures/dht_udp.rs"]
-mod dht_udp;
+use super::dht_udp;
 use std::{
     io,
     sync::{

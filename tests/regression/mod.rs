@@ -1,5 +1,8 @@
 //! Permanent user-reported regressions, explicitly registered and checked.
 #[cfg(feature = "torrent")]
+#[path = "../fixtures/dht_udp.rs"]
+mod dht_udp;
+#[cfg(feature = "torrent")]
 #[path = "../fixtures/local_seed.rs"]
 mod fixture;
 #[cfg(feature = "ffmpeg")]
@@ -90,3 +93,7 @@ mod regression_20261217_184211_enforce_torrent_destination_policy;
 #[cfg(feature = "rtp")]
 #[path = "20261217_233900_retryReservedRtcpPort.rs"]
 mod regression_20261217_233900_retry_reserved_rtcp_port;
+
+#[cfg(all(feature = "torrent", feature = "http"))]
+#[path = "20261219_212827_restoreTorrentPeerDiscoveryAndDhtBootstrap.rs"]
+mod regression_20261219_212827_restore_torrent_peer_discovery_and_dht_bootstrap;

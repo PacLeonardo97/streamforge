@@ -131,21 +131,45 @@ async fn real_dht_contacts_survive_file_restart_without_public_fallback() {
     .expect("local DHT restart deadline");
 }
 #[tokio::test]
-async fn persistence_requires_public_consent_and_nonempty_bootstrap() {
+async fn persistence_requires_public_consent_and_nonempty_pinned_bootstrap() {
     let store = Arc::new(MemoryStore::new(Limits::default()).unwrap());
-    let contacts = Arc::new(Contacts::new(store, Config::default()).unwrap());
+    let public_contacts = Arc::new(Contacts::new(store.clone(), Config::default()).unwrap());
     assert!(
         Engine::new(Default::default())
             .unwrap()
-            .with_dht_contacts(contacts.clone())
+            .with_dht_contacts(public_contacts.clone())
             .is_err()
+    );
+    // In PublicUnicast mode, an empty store still resolves the 4 standard public routers.
+    let public_plan = public_contacts
+        .resolve_bootstrap(true, &[], &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(public_plan.configured_routers, 4);
+
+    // In Pinned mode, empty bootstrap + empty store must fail without any public fallback.
+    let pinned_addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+    let pinned_contacts = Arc::new(
+        Contacts::new(
+            store,
+            Config {
+                bootstrap_nodes: Vec::new(),
+                policy: NodePolicy::Pinned(vec![pinned_addr]),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
     );
     let engine = Engine::new(TorrentConfig {
         public_discovery: true,
         ..Default::default()
     })
     .unwrap()
-    .with_dht_contacts(contacts)
+    .with_destination_policy(Arc::new(
+        NetworkPolicy::pinned([Destination::new(pinned_addr, Traffic::Dht)]).unwrap(),
+    ))
+    .unwrap()
+    .with_dht_contacts(pinned_contacts)
     .unwrap();
     assert!(matches!(
         engine
