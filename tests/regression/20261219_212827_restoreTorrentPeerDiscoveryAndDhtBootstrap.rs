@@ -423,3 +423,470 @@ async fn store_load_and_save_errors_propagate_explicitly() {
         Err(Error::Provider(_))
     ));
 }
+
+/// Deterministic BEP-15 UDP tracker returning a single compact IPv4 peer.
+async fn spawn_local_udp_tracker(
+    peer_addr: SocketAddr,
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    CancellationToken,
+    JoinHandle<()>,
+) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tracker_addr = socket.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+
+    let ip_octets = match peer_addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(_) => panic!("expected ipv4 peer"),
+    };
+    let port_bytes = peer_addr.port().to_be_bytes();
+
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let conn_id: u64 = 0x1122_3344_5566_7788;
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                recv = socket.recv_from(&mut buf) => {
+                    let Ok((len, from)) = recv else { break; };
+                    if len < 16 {
+                        continue;
+                    }
+                    let action = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    let tx_id = [buf[12], buf[13], buf[14], buf[15]];
+                    match action {
+                        0 => {
+                            // BEP 15 Connect response: action(0) + tx_id + connection_id
+                            let mut resp = [0u8; 16];
+                            resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                            resp[4..8].copy_from_slice(&tx_id);
+                            resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                            let _ = socket.send_to(&resp, from).await;
+                        }
+                        1 => {
+                            // BEP 15 Announce response: action(1) + tx_id + interval + leechers + seeders + 6-byte peer
+                            hits_clone.fetch_add(1, Ordering::SeqCst);
+                            let mut resp = Vec::with_capacity(26);
+                            resp.extend_from_slice(&1u32.to_be_bytes());
+                            resp.extend_from_slice(&tx_id);
+                            resp.extend_from_slice(&60u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&1u32.to_be_bytes());
+                            resp.extend_from_slice(&ip_octets);
+                            resp.extend_from_slice(&port_bytes);
+                            let _ = socket.send_to(&resp, from).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+    (tracker_addr, hits, cancel, task)
+}
+
+/// Deterministic local UDP DHT node that replies to `ping`/`find_node`/`get_peers`
+/// and returns `peer_addr` in `values` for `get_peers` queries (zero trackers/explicit peers).
+async fn spawn_local_dht_with_peer(
+    peer_addr: SocketAddr,
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    CancellationToken,
+    JoinHandle<()>,
+) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dht_addr = socket.local_addr().unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let queries_clone = Arc::clone(&queries);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+
+    let ip_octets = match peer_addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(_) => panic!("expected ipv4 peer"),
+    };
+    let port_bytes = peer_addr.port().to_be_bytes();
+    let mut compact_peer = [0u8; 6];
+    compact_peer[..4].copy_from_slice(&ip_octets);
+    compact_peer[4..6].copy_from_slice(&port_bytes);
+
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let node_id = b"streamforgedhtnode01";
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                recv = socket.recv_from(&mut buf) => {
+                    let Ok((len, from)) = recv else { break; };
+                    let packet = &buf[..len];
+                    // Extract transaction id `1:t<len>:<bytes>`
+                    let Some(t_pos) = packet.windows(3).position(|w| w == b"1:t") else {
+                        continue;
+                    };
+                    let after_t = &packet[t_pos + 3..];
+                    let Some(colon) = after_t.iter().position(|&b| b == b':') else {
+                        continue;
+                    };
+                    let Ok(t_len_str) = std::str::from_utf8(&after_t[..colon]) else {
+                        continue;
+                    };
+                    let Ok(t_len) = t_len_str.parse::<usize>() else {
+                        continue;
+                    };
+                    let t_start = colon + 1;
+                    if after_t.len() < t_start + t_len {
+                        continue;
+                    }
+                    let tx = &after_t[t_start..t_start + t_len];
+                    queries_clone.fetch_add(1, Ordering::SeqCst);
+
+                    let is_get_peers = packet.windows(11).any(|w| w == b"9:get_peers");
+                    let mut resp = Vec::with_capacity(160);
+                    resp.extend_from_slice(b"d1:rd2:id20:");
+                    resp.extend_from_slice(node_id);
+                    resp.extend_from_slice(b"5:nodes26:");
+                    resp.extend_from_slice(node_id);
+                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                    resp.extend_from_slice(&dht_addr.port().to_be_bytes());
+                    resp.extend_from_slice(b"6:nodes60:5:token4:tok1");
+                    if is_get_peers {
+                        resp.extend_from_slice(b"6:valuesl6:");
+                        resp.extend_from_slice(&compact_peer);
+                        resp.extend_from_slice(b"e");
+                    }
+                    resp.extend_from_slice(b"e1:t");
+                    resp.extend_from_slice(format!("{}:", tx.len()).as_bytes());
+                    resp.extend_from_slice(tx);
+                    resp.extend_from_slice(b"1:y1:re");
+                    let _ = socket.send_to(&resp, from).await;
+                }
+            }
+        }
+    });
+    (dht_addr, queries, cancel, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_opens_of_same_infohash_preserve_sibling_and_drop_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = vec![0x5Au8; 48 * 1024];
+    let file = dir.path().join("shared_infohash.bin");
+    tokio::fs::write(&file, &payload).await.unwrap();
+    let seed = LocalSeed::start(&file, Some(16 * 1024)).await.unwrap();
+
+    let (dht_addr, _, dht_stop, dht_task) = spawn_local_dht_with_peer(seed.address()).await;
+    let policy = Arc::new(
+        NetworkPolicy::pinned([
+            Destination::new(seed.address(), Traffic::PeerTcp),
+            Destination::new(dht_addr, Traffic::Dht),
+        ])
+        .unwrap(),
+    );
+    let store = Arc::new(MemoryStore::new(Limits::default()).unwrap());
+    let contacts = Arc::new(
+        Contacts::new(
+            store,
+            DhtConfig {
+                bootstrap_nodes: vec![dht_addr],
+                policy: NodePolicy::Pinned(vec![dht_addr]),
+                ..DhtConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let engine = Engine::new_progressive(
+        Config {
+            memory_bytes: 4 * 1024 * 1024,
+            sessions: 2,
+            piece_bytes: 256 * 1024,
+            timeout: Duration::from_secs(10),
+            public_discovery: true,
+            ..Config::default()
+        },
+        ProgressiveConfig {
+            read_ahead_bytes: 256 * 1024,
+            max_inflight_pieces: std::num::NonZeroUsize::new(2).unwrap(),
+        },
+    )
+    .unwrap()
+    .with_destination_policy(policy)
+    .unwrap()
+    .with_dht_contacts(contacts)
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let t1 = engine
+        .open_magnet(seed.magnet(), vec![seed.address()], &cancel)
+        .await
+        .expect("first open");
+    let t2 = engine
+        .open_magnet(seed.magnet(), vec![seed.address()], &cancel)
+        .await
+        .expect("second simultaneous open of same infohash");
+    assert_eq!(engine.resources().admitted_sessions, 2);
+
+    // Shutting down t1 must NEVER invalidate t2!
+    t1.shutdown_checked().await.unwrap();
+    assert_eq!(engine.resources().admitted_sessions, 1);
+
+    let mut reader = t2
+        .open_reader(0)
+        .await
+        .expect("t2 reader still live after t1 shutdown");
+    let mut buf = vec![0u8; 4096];
+    match &mut reader {
+        Reader::Seekable(r) => {
+            r.read_exact(&mut buf).await.unwrap();
+        }
+        Reader::Sequential(r) => {
+            r.read_exact(&mut buf).await.unwrap();
+        }
+    }
+    assert_eq!(buf, payload[..4096]);
+    drop(reader);
+
+    // Drop t2 without explicit shutdown() -> Drop must schedule cleanup and release permits/memory.
+    drop(t2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine.shutdown(&cancel).await.unwrap();
+    assert_eq!(engine.resources().admitted_sessions, 0);
+    assert_eq!(engine.reserved_bytes(), 0);
+    assert_eq!(engine.last_cleanup_error(), None);
+
+    dht_stop.cancel();
+    let _ = dht_task.await;
+    seed.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dht_only_discovery_and_udp_tracker_discovery_work_deterministically() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = vec![0x7Eu8; 32 * 1024];
+    let file = dir.path().join("discovery.bin");
+    tokio::fs::write(&file, &payload).await.unwrap();
+    let seed = LocalSeed::start(&file, Some(16 * 1024)).await.unwrap();
+
+    // 1. DHT-only discovery (NO trackers, NO explicit peers!)
+    let (dht_addr, dht_queries, dht_stop, dht_task) =
+        spawn_local_dht_with_peer(seed.address()).await;
+    let dht_policy = Arc::new(
+        NetworkPolicy::pinned([
+            Destination::new(seed.address(), Traffic::PeerTcp),
+            Destination::new(dht_addr, Traffic::Dht),
+        ])
+        .unwrap(),
+    );
+    let dht_store = Arc::new(MemoryStore::new(Limits::default()).unwrap());
+    let dht_contacts = Arc::new(
+        Contacts::new(
+            dht_store,
+            DhtConfig {
+                bootstrap_nodes: vec![dht_addr],
+                policy: NodePolicy::Pinned(vec![dht_addr]),
+                ..DhtConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let dht_engine = Engine::new(Config {
+        timeout: Duration::from_secs(10),
+        public_discovery: true,
+        ..Config::default()
+    })
+    .unwrap()
+    .with_destination_policy(dht_policy)
+    .unwrap()
+    .with_dht_contacts(dht_contacts)
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let t_dht = dht_engine
+        .open_magnet(seed.magnet(), vec![], &cancel)
+        .await
+        .expect("resolved purely via local UDP DHT fixture");
+    assert!(dht_queries.load(Ordering::SeqCst) > 0);
+    assert_eq!(t_dht.files()[0].length, payload.len() as u64);
+    t_dht.shutdown_checked().await.unwrap();
+    dht_engine.shutdown(&cancel).await.unwrap();
+    dht_stop.cancel();
+    let _ = dht_task.await;
+
+    // 2. UDP tracker discovery (BEP-15, NO explicit peers, NO DHT response!)
+    let (udp_tracker_addr, udp_hits, udp_stop, udp_task) =
+        spawn_local_udp_tracker(seed.address()).await;
+    let dead_dht = {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.local_addr().unwrap()
+    };
+    let udp_policy = Arc::new(
+        NetworkPolicy::pinned([
+            Destination::new(seed.address(), Traffic::PeerTcp),
+            Destination::new(udp_tracker_addr, Traffic::TrackerUdp),
+            Destination::new(dead_dht, Traffic::Dht),
+        ])
+        .unwrap(),
+    );
+    let udp_store = Arc::new(MemoryStore::new(Limits::default()).unwrap());
+    let udp_contacts = Arc::new(
+        Contacts::new(
+            udp_store,
+            DhtConfig {
+                bootstrap_nodes: vec![dead_dht],
+                policy: NodePolicy::Pinned(vec![dead_dht]),
+                ..DhtConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let udp_engine = Engine::new(Config {
+        timeout: Duration::from_secs(10),
+        public_discovery: true,
+        ..Config::default()
+    })
+    .unwrap()
+    .with_destination_policy(udp_policy)
+    .unwrap()
+    .with_dht_contacts(udp_contacts)
+    .unwrap();
+
+    let t_udp = udp_engine
+        .open_magnet_with_options(
+            seed.magnet(),
+            OpenOptions::new().with_trackers(vec![format!("udp://{udp_tracker_addr}/announce")]),
+            &cancel,
+        )
+        .await
+        .expect("resolved purely via local BEP-15 UDP tracker");
+    assert!(udp_hits.load(Ordering::SeqCst) > 0);
+    assert_eq!(t_udp.files()[0].length, payload.len() as u64);
+    t_udp.shutdown_checked().await.unwrap();
+    udp_engine.shutdown(&cancel).await.unwrap();
+    udp_stop.cancel();
+    let _ = udp_task.await;
+    seed.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_dht_recovers_bounded_and_never_interrupts_healthy_siblings() {
+    // Part A: Stalled session with dead DHT contact retries boundedly (2 attempts) then fails cleanly.
+    let dead_dht = {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.local_addr().unwrap()
+    };
+    let policy =
+        Arc::new(NetworkPolicy::pinned([Destination::new(dead_dht, Traffic::Dht)]).unwrap());
+    let store = Arc::new(MemoryStore::new(Limits::default()).unwrap());
+    let contacts = Arc::new(
+        Contacts::new(
+            store,
+            DhtConfig {
+                bootstrap_nodes: vec![dead_dht],
+                policy: NodePolicy::Pinned(vec![dead_dht]),
+                ..DhtConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let engine = Engine::new(Config {
+        timeout: Duration::from_secs(5),
+        metadata_timeout: Some(Duration::from_millis(300)),
+        public_discovery: true,
+        ..Config::default()
+    })
+    .unwrap()
+    .with_destination_policy(policy)
+    .unwrap()
+    .with_dht_contacts(contacts)
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let res = engine
+        .open_magnet(
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            vec![],
+            &cancel,
+        )
+        .await;
+    assert!(matches!(res, Err(Error::Timeout)));
+    assert_eq!(engine.recovery_attempts().await, 2);
+    assert_eq!(engine.resources().admitted_sessions, 0);
+    engine.shutdown(&cancel).await.unwrap();
+
+    // Part B: Healthy sibling torrent is NEVER interrupted when a second torrent times out.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = vec![0x33u8; 32 * 1024];
+    let file = dir.path().join("healthy_sibling.bin");
+    tokio::fs::write(&file, &payload).await.unwrap();
+    let seed = LocalSeed::start(&file, Some(16 * 1024)).await.unwrap();
+
+    let policy_b = Arc::new(
+        NetworkPolicy::pinned([
+            Destination::new(seed.address(), Traffic::PeerTcp),
+            Destination::new(dead_dht, Traffic::Dht),
+        ])
+        .unwrap(),
+    );
+    let store_b = Arc::new(MemoryStore::new(Limits::default()).unwrap());
+    let contacts_b = Arc::new(
+        Contacts::new(
+            store_b,
+            DhtConfig {
+                bootstrap_nodes: vec![dead_dht],
+                policy: NodePolicy::Pinned(vec![dead_dht]),
+                ..DhtConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let engine_b = Engine::new(Config {
+        sessions: 2,
+        timeout: Duration::from_secs(10),
+        public_discovery: true,
+        ..Config::default()
+    })
+    .unwrap()
+    .with_destination_policy(policy_b)
+    .unwrap()
+    .with_dht_contacts(contacts_b)
+    .unwrap();
+
+    let healthy = engine_b
+        .open_magnet(seed.magnet(), vec![seed.address()], &cancel)
+        .await
+        .expect("healthy sibling opened");
+
+    let failing = engine_b
+        .open_magnet_with_options(
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            OpenOptions::new().with_metadata_timeout(Duration::from_millis(300)),
+            &cancel,
+        )
+        .await;
+    assert!(matches!(failing, Err(Error::Timeout)));
+    // Shared session was NOT recycled while healthy sibling is active!
+    assert_eq!(engine_b.recovery_attempts().await, 0);
+    assert_eq!(engine_b.resources().admitted_sessions, 1);
+
+    // Healthy sibling still reads bytes cleanly!
+    let mut reader = healthy.open_reader(0).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    match &mut reader {
+        Reader::Seekable(r) => {
+            r.read_exact(&mut buf).await.unwrap();
+        }
+        Reader::Sequential(r) => {
+            r.read_exact(&mut buf).await.unwrap();
+        }
+    }
+    assert_eq!(buf, payload[..4096]);
+    drop(reader);
+    healthy.shutdown_checked().await.unwrap();
+    engine_b.shutdown(&cancel).await.unwrap();
+    seed.stop().await;
+}

@@ -24,13 +24,19 @@ use librqbit::{
     SessionOptions, api::TorrentIdOrHash, storage::StorageFactoryExt,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+
+/// Maximum bounded post-init DHT recovery retries before surfacing a timeout.
+const MAX_DHT_RECOVERY_ATTEMPTS: u32 = 2;
 /// Parsed v1 magnet. Deliberately omits Debug to avoid tracker credential logging.
 pub struct Magnet {
     /// Canonical lowercase 40-character BTIH.
@@ -306,11 +312,36 @@ pub struct EngineResources {
     pub delivered_bytes: u64,
 }
 
+type MemoryStateHandle = Arc<Mutex<Option<Arc<storage::Data>>>>;
+type ProgressiveStateHandle = Arc<Mutex<Option<Arc<storage_adapter::Data>>>>;
+
+struct SharedTorrentEntry {
+    refs: usize,
+    state: MemoryStateHandle,
+    progressive_state: ProgressiveStateHandle,
+}
+
 struct SharedSession {
     session: Arc<Session>,
     cancel: CancellationToken,
     bootstrap_plan: dht::BootstrapPlan,
     bootstrap_ms: u64,
+    torrents: Arc<Mutex<HashMap<usize, SharedTorrentEntry>>>,
+    recovery_attempts: u32,
+}
+
+enum OwnedTorrentInput {
+    Bytes(Vec<u8>),
+    Url(String),
+}
+
+impl OwnedTorrentInput {
+    fn as_add_torrent(&self) -> AddTorrent<'_> {
+        match self {
+            Self::Bytes(bytes) => AddTorrent::from_bytes(bytes.clone()),
+            Self::Url(url) => AddTorrent::from_url(url),
+        }
+    }
 }
 
 /// A bounded session factory with shared logical storage, optional warm public
@@ -324,6 +355,8 @@ pub struct Engine {
     progressive: Option<ProgressiveConfig>,
     dht_contacts: Option<Arc<dht::Contacts>>,
     shared_session: Arc<AsyncMutex<Option<SharedSession>>>,
+    last_dht_error: Arc<Mutex<Option<String>>>,
+    last_cleanup_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for Engine {
@@ -404,18 +437,21 @@ pub struct DiscoveryMetrics {
 
 /// Owns one torrent lifecycle (backed either by the engine's shared warm public
 /// session or an isolated private session). Explicit shutdown stops peers and
-/// releases storage. Drop requests cancellation; call shutdown to await cleanup.
+/// releases storage. Drop requests cancellation and schedules bounded cleanup;
+/// call [`Torrent::shutdown`] or [`Torrent::shutdown_checked`] to await cleanup.
 pub struct Torrent {
     session: Arc<Session>,
     torrent_id: usize,
-    shared_session: bool,
+    shared_torrents: Option<Arc<Mutex<HashMap<usize, SharedTorrentEntry>>>>,
+    last_cleanup_error: Arc<Mutex<Option<String>>>,
+    cleaned_up: AtomicBool,
     reader_counters: Arc<read_metrics::Counters>,
     handle: Arc<ManagedTorrent>,
     cancel: CancellationToken,
     name: Option<String>,
     files: Vec<File>,
-    state: Arc<Mutex<Option<Arc<storage::Data>>>>,
-    progressive_state: Arc<Mutex<Option<Arc<storage_adapter::Data>>>>,
+    state: MemoryStateHandle,
+    progressive_state: ProgressiveStateHandle,
     progressive: Option<ProgressiveConfig>,
     dht_contacts: Option<Arc<dht::Contacts>>,
     bootstrap_plan: dht::BootstrapPlan,
@@ -491,6 +527,8 @@ impl Engine {
             progressive: None,
             dht_contacts: None,
             shared_session: Arc::new(AsyncMutex::new(None)),
+            last_dht_error: Arc::new(Mutex::new(None)),
+            last_cleanup_error: Arc::new(Mutex::new(None)),
         })
     }
     /// Configure a finite destination policy before starting sessions.
@@ -596,7 +634,7 @@ impl Engine {
                 ));
             }
         }
-        self.open(AddTorrent::from_bytes(bytes), 0, options, cancel)
+        self.open(OwnedTorrentInput::Bytes(bytes), 0, options, cancel)
             .await
     }
 
@@ -642,12 +680,50 @@ impl Engine {
         options.trackers.clear();
         let canonical = magnet.canonical();
         self.open(
-            AddTorrent::from_url(&canonical),
+            OwnedTorrentInput::Url(canonical),
             magnet_tracker_count,
             options,
             cancel,
         )
         .await
+    }
+
+    /// Last non-fatal DHT checkpoint error recorded during background cleanup, if any.
+    pub fn last_dht_error(&self) -> Option<String> {
+        self.last_dht_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Last non-fatal torrent removal/cleanup error recorded during shutdown or drop, if any.
+    pub fn last_cleanup_error(&self) -> Option<String> {
+        self.last_cleanup_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Number of bounded post-initialization DHT recovery attempts performed on
+    /// the current shared public session.
+    pub async fn recovery_attempts(&self) -> u32 {
+        self.shared_session
+            .lock()
+            .await
+            .as_ref()
+            .map_or(0, |s| s.recovery_attempts)
+    }
+
+    fn record_dht_error(&self, err: &Error) {
+        if let Ok(mut guard) = self.last_dht_error.lock() {
+            *guard = Some(err.to_string());
+        }
+    }
+
+    fn record_cleanup_error(&self, err: impl std::fmt::Display) {
+        if let Ok(mut guard) = self.last_cleanup_error.lock() {
+            *guard = Some(err.to_string());
+        }
     }
 
     /// Read live DHT discovery observability from the engine's warm shared public
@@ -743,13 +819,19 @@ impl Engine {
     async fn ensure_public_session(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<(Arc<Session>, dht::BootstrapPlan, u64)> {
+    ) -> Result<(
+        Arc<Session>,
+        Arc<Mutex<HashMap<usize, SharedTorrentEntry>>>,
+        dht::BootstrapPlan,
+        u64,
+    )> {
         let mut guard = self.shared_session.lock().await;
         if let Some(shared) = guard.as_ref()
             && !shared.cancel.is_cancelled()
         {
             return Ok((
                 Arc::clone(&shared.session),
+                Arc::clone(&shared.torrents),
                 shared.bootstrap_plan.clone(),
                 shared.bootstrap_ms,
             ));
@@ -770,56 +852,135 @@ impl Engine {
             .build_public_session(&plan, &session_cancel, bootstrap_timeout)
             .await;
 
-        let (session, effective_plan, bootstrap_ms) = match build_result {
-            Ok((session, elapsed)) => (session, plan, elapsed),
-            Err(first_err)
-                if !cancel.is_cancelled()
-                    && plan.configured_routers > 0
-                    && (plan.restored_contacts > 0 || plan.additional_contacts > 0) =>
-            {
-                // Bounded automatic recovery: retry with the 4 standard public routers
-                // alone so dead/unresponsive persisted contacts never break discovery.
-                session_cancel.cancel();
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                let fallback_plan = dht::public_bootstrap_plan(&[]);
-                let retry_cancel = CancellationToken::new();
-                match self
-                    .build_public_session(&fallback_plan, &retry_cancel, bootstrap_timeout)
-                    .await
+        let (session, effective_plan, bootstrap_ms, active_cancel, recovery_attempts) =
+            match build_result {
+                Ok((session, elapsed)) => (session, plan, elapsed, session_cancel, 0),
+                Err(first_err)
+                    if !cancel.is_cancelled()
+                        && plan.configured_routers > 0
+                        && (plan.restored_contacts > 0 || plan.additional_contacts > 0) =>
                 {
-                    Ok((session, elapsed)) => {
-                        *guard = Some(SharedSession {
-                            session: Arc::clone(&session),
-                            cancel: retry_cancel,
-                            bootstrap_plan: fallback_plan.clone(),
-                            bootstrap_ms: elapsed,
-                        });
-                        return Ok((session, fallback_plan, elapsed));
+                    // Bounded automatic recovery: retry with the 4 standard public routers
+                    // alone so dead/unresponsive persisted contacts never break discovery.
+                    session_cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
                     }
-                    Err(_) => return Err(first_err),
+                    let fallback_plan = dht::public_bootstrap_plan(&[]);
+                    let retry_cancel = CancellationToken::new();
+                    match self
+                        .build_public_session(&fallback_plan, &retry_cancel, bootstrap_timeout)
+                        .await
+                    {
+                        Ok((session, elapsed)) => {
+                            (session, fallback_plan, elapsed, retry_cancel, 1)
+                        }
+                        Err(_) => {
+                            retry_cancel.cancel();
+                            return Err(first_err);
+                        }
+                    }
                 }
-            }
-            Err(err) => {
-                session_cancel.cancel();
-                return Err(err);
-            }
-        };
+                Err(err) => {
+                    session_cancel.cancel();
+                    return Err(err);
+                }
+            };
 
+        let torrents = Arc::new(Mutex::new(HashMap::new()));
         *guard = Some(SharedSession {
             session: Arc::clone(&session),
-            cancel: session_cancel,
+            cancel: active_cancel,
             bootstrap_plan: effective_plan.clone(),
             bootstrap_ms,
+            torrents: Arc::clone(&torrents),
+            recovery_attempts,
         });
-        Ok((session, effective_plan, bootstrap_ms))
+        Ok((session, torrents, effective_plan, bootstrap_ms))
+    }
+
+    /// Attempts bounded recovery of a stalled shared public session when the
+    /// session initialized cleanly but discovered zero responsive DHT nodes and
+    /// has NO healthy sibling torrents active. Returns `Ok(true)` if the session
+    /// was recycled and the caller should retry once.
+    async fn try_recover_stalled_public_session(&self, cancel: &CancellationToken) -> Result<bool> {
+        if !self.config.public_discovery || cancel.is_cancelled() {
+            return Ok(false);
+        }
+
+        let (policy, max_nodes) = match &self.dht_contacts {
+            Some(contacts) => (contacts.policy().clone(), contacts.max_nodes()),
+            None => (dht::NodePolicy::PublicUnicast, 512),
+        };
+
+        let mut guard = self.shared_session.lock().await;
+        let Some(shared) = guard.as_ref() else {
+            return Ok(false);
+        };
+
+        // Never interrupt healthy sibling torrents sharing this session.
+        let has_healthy_siblings = shared
+            .torrents
+            .lock()
+            .map(|map| !map.is_empty())
+            .unwrap_or(true);
+        if has_healthy_siblings || shared.recovery_attempts >= MAX_DHT_RECOVERY_ATTEMPTS {
+            return Ok(false);
+        }
+
+        let snapshot =
+            dht::inspect_session_dht(&shared.session, &policy, max_nodes, &shared.bootstrap_plan);
+        if snapshot.responsive_nodes > 0 {
+            return Ok(false);
+        }
+
+        let next_attempt = shared.recovery_attempts + 1;
+        let previous = guard.take().expect("shared session checked above");
+        previous.cancel.cancel();
+        previous.session.stop().await;
+
+        let backoff = Duration::from_millis(250u64 << (next_attempt - 1).min(3));
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            () = tokio::time::sleep(backoff) => {}
+        }
+
+        let bootstrap_timeout = self.config.bootstrap_timeout.unwrap_or(self.config.timeout);
+        let fallback_plan = match &policy {
+            dht::NodePolicy::PublicUnicast => {
+                // Retry with the 4 standard public routers + caller additional contacts
+                // (omitting potentially stale persisted contacts from this recovery cycle).
+                dht::public_bootstrap_plan(&self.config.additional_dht_contacts)
+            }
+            dht::NodePolicy::Pinned(_) => match &self.dht_contacts {
+                Some(contacts) => {
+                    contacts
+                        .resolve_bootstrap(true, &self.config.additional_dht_contacts, cancel)
+                        .await?
+                }
+                None => return Ok(false),
+            },
+        };
+
+        let retry_cancel = CancellationToken::new();
+        let (session, bootstrap_ms) = self
+            .build_public_session(&fallback_plan, &retry_cancel, bootstrap_timeout)
+            .await?;
+        *guard = Some(SharedSession {
+            session,
+            cancel: retry_cancel,
+            bootstrap_plan: fallback_plan,
+            bootstrap_ms,
+            torrents: Arc::new(Mutex::new(HashMap::new())),
+            recovery_attempts: next_attempt,
+        });
+        Ok(true)
     }
 
     async fn open(
         &self,
-        input: AddTorrent<'_>,
+        input: OwnedTorrentInput,
         magnet_tracker_count: usize,
         options: OpenOptions,
         parent: &CancellationToken,
@@ -848,16 +1009,57 @@ impl Engine {
                 .authorize(*peer, policy::Traffic::PeerTcp)
                 .map_err(|_| Error::Invalid("initial peer denied by destination policy".into()))?;
         }
-        let explicit_peer_count = initial_peers.len();
 
+        loop {
+            match self
+                .open_once(
+                    &input,
+                    total_tracker_count,
+                    &initial_peers,
+                    &validated_trackers,
+                    override_metadata_timeout,
+                    parent,
+                )
+                .await
+            {
+                Ok(torrent) => return Ok(torrent),
+                Err(error)
+                    if matches!(error, Error::Timeout)
+                        && self.config.public_discovery
+                        && !parent.is_cancelled() =>
+                {
+                    match self.try_recover_stalled_public_session(parent).await {
+                        Ok(true) => continue,
+                        Ok(false) => return Err(error),
+                        Err(recovery_err) => {
+                            self.record_dht_error(&recovery_err);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn open_once(
+        &self,
+        input: &OwnedTorrentInput,
+        total_tracker_count: usize,
+        initial_peers: &[SocketAddr],
+        validated_trackers: &[String],
+        override_metadata_timeout: Option<Duration>,
+        parent: &CancellationToken,
+    ) -> Result<Torrent> {
+        let explicit_peer_count = initial_peers.len();
         let slot = self
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Exhausted("torrent sessions"))?;
         let cancel = parent.child_token();
-        let state = Arc::new(Mutex::new(None));
-        let progressive_state = Arc::new(Mutex::new(None));
+        let state: MemoryStateHandle = Arc::new(Mutex::new(None));
+        let progressive_state: ProgressiveStateHandle = Arc::new(Mutex::new(None));
 
         let factory = if self.progressive.is_some() {
             upstream(storage_adapter::ProgressiveStorageFactory::new(
@@ -877,42 +1079,43 @@ impl Engine {
             .boxed()
         };
 
-        let (session, shared_session, bootstrap_plan, bootstrap_ms) =
-            if self.config.public_discovery {
-                let (session, plan, elapsed) = self.ensure_public_session(&cancel).await?;
-                (session, true, plan, elapsed)
-            } else {
-                let bootstrap_timeout =
-                    self.config.bootstrap_timeout.unwrap_or(self.config.timeout);
-                let started = Instant::now();
-                let session = crate::core::bounded(&cancel, bootstrap_timeout, async {
-                    upstream(
-                        Session::new_with_opts(
-                            std::env::temp_dir(),
-                            SessionOptions {
-                                network_policy: Some(self.network_policy.clone()),
-                                dht: None,
-                                disable_trackers: true,
-                                disable_local_service_discovery: true,
-                                persistence: None,
-                                cancellation_token: Some(cancel.clone()),
-                                peer_limit: Some(self.config.peers),
-                                concurrent_init_limit: Some(1),
-                                disable_upload: !self.config.seed,
-                                ratelimits: librqbit::limits::LimitsConfig {
-                                    download_bps: self.config.download_bps,
-                                    upload_bps: self.config.upload_bps,
-                                },
-                                ..Default::default()
+        let (session, shared_torrents, bootstrap_plan, bootstrap_ms) = if self
+            .config
+            .public_discovery
+        {
+            let (session, torrents, plan, elapsed) = self.ensure_public_session(&cancel).await?;
+            (session, Some(torrents), plan, elapsed)
+        } else {
+            let bootstrap_timeout = self.config.bootstrap_timeout.unwrap_or(self.config.timeout);
+            let started = Instant::now();
+            let session = crate::core::bounded(&cancel, bootstrap_timeout, async {
+                upstream(
+                    Session::new_with_opts(
+                        std::env::temp_dir(),
+                        SessionOptions {
+                            network_policy: Some(self.network_policy.clone()),
+                            dht: None,
+                            disable_trackers: true,
+                            disable_local_service_discovery: true,
+                            persistence: None,
+                            cancellation_token: Some(cancel.clone()),
+                            peer_limit: Some(self.config.peers),
+                            concurrent_init_limit: Some(1),
+                            disable_upload: !self.config.seed,
+                            ratelimits: librqbit::limits::LimitsConfig {
+                                download_bps: self.config.download_bps,
+                                upload_bps: self.config.upload_bps,
                             },
-                        )
-                        .await,
+                            ..Default::default()
+                        },
                     )
-                })
-                .await?;
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                (session, false, dht::BootstrapPlan::default(), elapsed)
-            };
+                    .await,
+                )
+            })
+            .await?;
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (session, None, dht::BootstrapPlan::default(), elapsed)
+        };
 
         let metadata_timeout = override_metadata_timeout
             .or(self.config.metadata_timeout)
@@ -920,17 +1123,22 @@ impl Engine {
         let read_timeout = self.config.read_timeout.unwrap_or(self.config.timeout);
         let metadata_started = Instant::now();
 
-        let added_id = Arc::new(Mutex::new(None::<usize>));
-        let added_id_capture = Arc::clone(&added_id);
+        let registered = Arc::new(Mutex::new(None::<usize>));
+        let registered_capture = Arc::clone(&registered);
+        let shared_torrents_ref = shared_torrents.clone();
+        let state_ref = Arc::clone(&state);
+        let progressive_state_ref = Arc::clone(&progressive_state);
+
         let result = crate::core::bounded(&cancel, metadata_timeout, async {
             let response = upstream(
                 session
                     .add_torrent(
-                        input,
+                        input.as_add_torrent(),
                         Some(AddTorrentOptions {
-                            initial_peers: (!initial_peers.is_empty()).then_some(initial_peers),
+                            initial_peers: (!initial_peers.is_empty())
+                                .then(|| initial_peers.to_vec()),
                             trackers: (!validated_trackers.is_empty())
-                                .then_some(validated_trackers),
+                                .then(|| validated_trackers.to_vec()),
                             storage_factory: Some(factory),
                             progressive_max_inflight_pieces: self
                                 .progressive
@@ -941,12 +1149,38 @@ impl Engine {
                     )
                     .await,
             )?;
-            let (torrent_id, handle) = match response {
-                AddTorrentResponse::Added(id, handle)
-                | AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle),
+            let (torrent_id, handle, already_managed) = match response {
+                AddTorrentResponse::Added(id, handle) => (id, handle, false),
+                AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle, true),
                 AddTorrentResponse::ListOnly(_) => return Err(Error::Task),
             };
-            if let Ok(mut guard) = added_id_capture.lock() {
+            let (effective_state, effective_progressive_state) =
+                if let Some(ref map) = shared_torrents_ref {
+                    let mut guard = map.lock().map_err(|_| Error::Task)?;
+                    if already_managed && let Some(entry) = guard.get_mut(&torrent_id) {
+                        entry.refs += 1;
+                        (
+                            Arc::clone(&entry.state),
+                            Arc::clone(&entry.progressive_state),
+                        )
+                    } else {
+                        let entry = guard
+                            .entry(torrent_id)
+                            .or_insert_with(|| SharedTorrentEntry {
+                                refs: 0,
+                                state: Arc::clone(&state_ref),
+                                progressive_state: Arc::clone(&progressive_state_ref),
+                            });
+                        entry.refs += 1;
+                        (
+                            Arc::clone(&entry.state),
+                            Arc::clone(&entry.progressive_state),
+                        )
+                    }
+                } else {
+                    (Arc::clone(&state_ref), Arc::clone(&progressive_state_ref))
+                };
+            if let Ok(mut guard) = registered_capture.lock() {
                 *guard = Some(torrent_id);
             }
             upstream(handle.wait_until_initialized().await)?;
@@ -986,52 +1220,68 @@ impl Engine {
                     Ok((display_name, files))
                 },
             ))??;
-            Ok((torrent_id, handle, name, files))
+            Ok((
+                torrent_id,
+                handle,
+                name,
+                files,
+                effective_state,
+                effective_progressive_state,
+            ))
         })
         .await;
 
         let metadata_ms = u64::try_from(metadata_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
-            Ok((torrent_id, handle, name, files)) => Ok(Torrent {
-                session,
-                torrent_id,
-                shared_session,
-                reader_counters: self.reader_counters.clone(),
-                handle,
-                cancel,
-                name,
-                files,
-                state,
-                progressive_state,
-                progressive: self.progressive,
-                dht_contacts: self.dht_contacts.clone(),
-                bootstrap_plan,
-                bootstrap_ms,
-                metadata_ms,
-                tracker_count: total_tracker_count,
-                explicit_peer_count,
-                _slot: slot,
-                read_timeout,
-            }),
+            Ok((torrent_id, handle, name, files, effective_state, effective_progressive_state)) => {
+                Ok(Torrent {
+                    session,
+                    torrent_id,
+                    shared_torrents,
+                    last_cleanup_error: Arc::clone(&self.last_cleanup_error),
+                    cleaned_up: AtomicBool::new(false),
+                    reader_counters: self.reader_counters.clone(),
+                    handle,
+                    cancel,
+                    name,
+                    files,
+                    state: effective_state,
+                    progressive_state: effective_progressive_state,
+                    progressive: self.progressive,
+                    dht_contacts: self.dht_contacts.clone(),
+                    bootstrap_plan,
+                    bootstrap_ms,
+                    metadata_ms,
+                    tracker_count: total_tracker_count,
+                    explicit_peer_count,
+                    _slot: slot,
+                    read_timeout,
+                })
+            }
             Err(error) => {
                 cancel.cancel();
-                if shared_session {
-                    let cleanup_id = added_id.lock().ok().and_then(|guard| *guard);
-                    if let Some(id) = cleanup_id
-                        && let Err(del_err) = session.delete(TorrentIdOrHash::Id(id), false).await
-                    {
-                        let _ = del_err;
+                if let Some(ref map) = shared_torrents {
+                    let cleanup_id = registered.lock().ok().and_then(|guard| *guard);
+                    if let Some(id) = cleanup_id {
+                        let should_delete = release_shared_entry(map, id);
+                        if should_delete
+                            && let Err(del_err) =
+                                session.delete(TorrentIdOrHash::Id(id), false).await
+                        {
+                            self.record_cleanup_error(del_err);
+                        }
                     }
                     // Persist any responsive DHT contacts discovered before metadata failure
-                    // using a fresh bounded token so cancelled opens still save good nodes.
+                    // or external cancellation using a fresh bounded token.
                     if let Some(contacts) = &self.dht_contacts {
                         let save_cancel = CancellationToken::new();
                         if let Err(save_err) = contacts.checkpoint(&session, &save_cancel).await {
-                            let _ = save_err;
+                            self.record_dht_error(&save_err);
                         }
                     }
                 } else {
                     session.stop().await;
+                    clear_state_handles(&state, &progressive_state);
                 }
                 Err(error)
             }
@@ -1198,54 +1448,127 @@ impl Torrent {
     }
     /// Stop this torrent and save a final DHT contact checkpoint.
     ///
-    /// For engines sharing a warm public DHT session, only this torrent is
-    /// removed from the session so sibling and subsequent torrents retain warm
-    /// DHT state. Storage/policy/cancellation errors propagate explicitly.
+    /// For engines sharing a warm public DHT session, only removes this torrent
+    /// from the backend session when its last handle shuts down, so sibling
+    /// handles for the same infohash remain live and unaffected. Both checkpoint
+    /// and backend removal errors propagate explicitly.
     pub async fn shutdown_preserving_dht(self, cancel: &CancellationToken) -> Result<()> {
+        self.cleaned_up.store(true, Ordering::SeqCst);
         self.cancel.cancel();
         let checkpoint = self.checkpoint_dht(cancel).await;
-        if self.shared_session {
-            let _ = self
-                .session
-                .delete(TorrentIdOrHash::Id(self.torrent_id), false)
-                .await;
-        } else {
-            self.session.stop().await;
-        }
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.progressive_state.lock() {
-            *guard = None;
-        }
-        checkpoint.map(|_| ())
+        let removal = self.teardown_session_handle().await;
+        checkpoint.map(|_| ())?;
+        removal
+    }
+
+    /// Stop this torrent and propagate any backend removal error explicitly.
+    pub async fn shutdown_checked(self) -> Result<()> {
+        self.cleaned_up.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        self.teardown_session_handle().await
     }
 
     /// Stop this torrent and release its storage once all readers/bridges drop.
     ///
-    /// For engines sharing a warm public DHT session, removes only this torrent
-    /// while keeping the shared DHT session alive until [`Engine::shutdown`].
+    /// Any backend removal error is recorded on [`Engine::last_cleanup_error`]
+    /// rather than silently discarded.
     pub async fn shutdown(self) {
+        self.cleaned_up.store(true, Ordering::SeqCst);
         self.cancel.cancel();
-        if self.shared_session {
-            let _ = self
-                .session
-                .delete(TorrentIdOrHash::Id(self.torrent_id), false)
-                .await;
+        if let Err(err) = self.teardown_session_handle().await
+            && let Ok(mut guard) = self.last_cleanup_error.lock()
+        {
+            *guard = Some(err.to_string());
+        }
+    }
+
+    async fn teardown_session_handle(&self) -> Result<()> {
+        if let Some(ref map) = self.shared_torrents {
+            if release_shared_entry(map, self.torrent_id) {
+                let res = upstream(
+                    self.session
+                        .delete(TorrentIdOrHash::Id(self.torrent_id), false)
+                        .await,
+                );
+                clear_state_handles(&self.state, &self.progressive_state);
+                return res;
+            }
+            Ok(())
         } else {
             self.session.stop().await;
-        }
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.progressive_state.lock() {
-            *guard = None;
+            clear_state_handles(&self.state, &self.progressive_state);
+            Ok(())
         }
     }
 }
+
+fn clear_state_handles(state: &MemoryStateHandle, progressive_state: &ProgressiveStateHandle) {
+    if let Ok(mut guard) = state.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = progressive_state.lock() {
+        *guard = None;
+    }
+}
+
+/// Decrements the reference count for `torrent_id` inside a shared session.
+/// Returns `true` when the last handle has been released and the caller must
+/// remove `torrent_id` from the underlying `librqbit::Session`.
+fn release_shared_entry(
+    map: &Mutex<HashMap<usize, SharedTorrentEntry>>,
+    torrent_id: usize,
+) -> bool {
+    let Ok(mut guard) = map.lock() else {
+        return true;
+    };
+    let should_remove = match guard.get_mut(&torrent_id) {
+        Some(entry) if entry.refs > 1 => {
+            entry.refs -= 1;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
+    if should_remove {
+        if let Some(entry) = guard.remove(&torrent_id) {
+            clear_state_handles(&entry.state, &entry.progressive_state);
+        }
+        return true;
+    }
+    false
+}
+
 impl Drop for Torrent {
     fn drop(&mut self) {
+        if self.cleaned_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.cancel.cancel();
+        if let Some(ref map) = self.shared_torrents {
+            if release_shared_entry(map, self.torrent_id) {
+                clear_state_handles(&self.state, &self.progressive_state);
+                let session = Arc::clone(&self.session);
+                let id = self.torrent_id;
+                let last_err = Arc::clone(&self.last_cleanup_error);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Err(err) = session.delete(TorrentIdOrHash::Id(id), false).await
+                            && let Ok(mut guard) = last_err.lock()
+                        {
+                            *guard = Some(err.to_string());
+                        }
+                    });
+                }
+            }
+        } else {
+            clear_state_handles(&self.state, &self.progressive_state);
+            let session = Arc::clone(&self.session);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    session.stop().await;
+                });
+            }
+        }
     }
 }
 
