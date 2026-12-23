@@ -37,6 +37,8 @@ pub struct Builder {
     http: Option<http::HttpProvider>,
     #[cfg(feature = "ffmpeg")]
     ffmpeg: Option<ffmpeg::Ffmpeg>,
+    #[cfg(feature = "ffmpeg-native")]
+    ffmpeg_native: Option<ffmpeg::native::NativeFfmpeg>,
     #[cfg(feature = "torrent")]
     torrent: Option<torrent::Engine>,
     custom_providers: std::collections::BTreeMap<String, std::sync::Arc<dyn SourceProvider>>,
@@ -52,6 +54,12 @@ impl Builder {
     #[cfg(feature = "ffmpeg")]
     pub fn ffmpeg(mut self, config: ffmpeg::Config) -> Result<Self> {
         self.ffmpeg = Some(ffmpeg::Ffmpeg::new(config)?);
+        Ok(self)
+    }
+    /// Configure the optional in-process native FFmpeg backend (`libav*` bindings).
+    #[cfg(feature = "ffmpeg-native")]
+    pub fn ffmpeg_native(mut self, config: ffmpeg::native::NativeConfig) -> Result<Self> {
+        self.ffmpeg_native = Some(ffmpeg::native::NativeFfmpeg::new(config)?);
         Ok(self)
     }
     /// Configure the shared torrent resource pool.
@@ -147,6 +155,13 @@ impl StreamForge {
             .ffmpeg
             .as_ref()
             .ok_or(Error::Unsupported("FFmpeg is not configured"))
+    }
+    /// Configured in-process native FFmpeg backend. Returns an explicit error when absent.
+    #[cfg(feature = "ffmpeg-native")]
+    pub fn native_media(&self) -> Result<&ffmpeg::native::NativeFfmpeg> {
+        self.config.ffmpeg_native.as_ref().ok_or(Error::Unsupported(
+            "native FFmpeg backend is not configured",
+        ))
     }
     /// Configured torrent pool. File selection remains explicit.
     #[cfg(feature = "torrent")]

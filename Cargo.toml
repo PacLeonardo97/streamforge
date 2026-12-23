@@ -25,6 +25,7 @@ default = []
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util", "tokio/net", "tokio-util/io"]
 torrent = ["dep:librqbit", "dep:librqbit-core", "dep:streamforge-librqbit-core", "dep:anyhow", "dep:uuid", "tokio/net", "tokio/rt-multi-thread"]
 ffmpeg = ["dep:serde", "dep:serde_json", "dep:tempfile", "tokio/process"]
+ffmpeg-native = ["ffmpeg", "dep:ac-ffmpeg"]
 rtp = ["tokio/net"]
 webrtc = ["dep:webrtc-backend", "dep:rtc", "dep:async-trait", "dep:rand", "dep:bytes", "dep:rustls"]
 full = ["http", "torrent", "ffmpeg", "rtp", "webrtc"]
@@ -51,6 +52,7 @@ async-trait = { version = "=0.1.92", optional = true }
 rand = { version = "=0.10.4", optional = true }
 webrtc-backend = { package = "webrtc", version = "=0.21.2", optional = true }
 tempfile = { version = "3.27", optional = true }
+ac-ffmpeg = { version = "0.19.0", optional = true }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["net", "process", "rt-multi-thread", "io-std", "test-util"] }
@@ -189,5 +191,10 @@ required-features = ["rtp"]
 name = "rtp_reader"
 path = "tests/integration/rtp_reader.rs"
 required-features = ["ffmpeg", "rtp"]
+
+[[test]]
+name = "ffmpeg_native"
+path = "tests/integration/ffmpeg_native.rs"
+required-features = ["ffmpeg-native"]
 
 

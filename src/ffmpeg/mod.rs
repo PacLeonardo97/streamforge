@@ -1942,6 +1942,10 @@ pub mod opus_stream;
 /// Explicit typed raw PCM conversion, resampling and Opus encoding.
 pub mod pcm_convert;
 
+/// Optional in-process native FFmpeg backend using maintained C bindings (`libav*`).
+#[cfg(feature = "ffmpeg-native")]
+pub mod native;
+
 #[cfg(all(test, unix))]
 mod resource_tests {
     use super::*;

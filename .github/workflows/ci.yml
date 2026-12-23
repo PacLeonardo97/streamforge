@@ -53,15 +53,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libssl-dev pkg-config
+          sudo apt-get install -y ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libssl-dev pkg-config
 
       - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install ffmpeg pkg-config
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
-        run: choco install ffmpeg --no-progress -y
+        shell: pwsh
+        run: |
+          choco install ffmpeg-shared --no-progress -y
+          $ffmpegRoot = (Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg-shared\tools" -Directory -Filter "ffmpeg-*" | Select-Object -First 1).FullName
+          if (-not $ffmpegRoot) { throw "ffmpeg-shared directory not found" }
+          "FFMPEG_INCLUDE_DIR=$ffmpegRoot\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FFMPEG_LIB_DIR=$ffmpegRoot\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$ffmpegRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned Rust
         shell: bash
