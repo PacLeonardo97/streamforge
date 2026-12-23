@@ -7,21 +7,21 @@
 //! Every FFmpeg context (`Demuxer`, `Muxer`, decoders, encoders, resamplers,
 //! scalers, packets, frames) is RAII-owned and released automatically on drop.
 //!
-//! # Parity with the CLI [`super::Ffmpeg`] backend
+//! # Parity with the CLI [`crate::ffmpeg::Ffmpeg`] backend
 //! - Implemented in-process (never spawns `ffmpeg`/`ffprobe`):
-//!   - [`NativeFfmpeg::probe`] (container, duration, stream indices, codecs, kinds,
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::probe`] (container, duration, stream indices, codecs, kinds,
 //!     dimensions, pixel format, sample rate, channels, channel layout, bitrate)
-//!   - [`NativeFfmpeg::demux_summary`] (in-process packet demuxing)
-//!   - [`NativeFfmpeg::pcm`] (in-process demux -> audio decode -> `libswresample` -> `s16le` PCM)
-//!   - [`NativeFfmpeg::decode_video_frames`] (in-process demux -> video decode -> optional `libswscale` RGB24 scaling)
-//!   - [`NativeFfmpeg::remux`] (in-process container remux with atomic no-replace publication)
-//!   - [`NativeFfmpeg::transcode_audio`] (in-process audio decode -> resample -> encode -> mux with atomic publication)
-//! - Explicit parity gaps (kept on the CLI [`super::Ffmpeg`] backend):
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::demux_summary`] (in-process packet demuxing)
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::pcm`] (in-process demux -> audio decode -> `libswresample` -> `s16le` PCM)
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::decode_video_frames`] (in-process demux -> video decode -> optional `libswscale` RGB24 scaling)
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::remux`] (in-process container remux with atomic no-replace publication)
+//!   - [`crate::ffmpeg::native::NativeFfmpeg::transcode_audio`] (in-process audio decode -> resample -> encode -> mux with atomic publication)
+//! - Explicit parity gaps (kept on the CLI [`crate::ffmpeg::Ffmpeg`] backend):
 //!   - Stream `language`, `profile`, `hdr` color signaling, and rational `frame_rate`
 //!     are not exposed by `ac-ffmpeg 0.19.0`'s safe `Stream` wrapper and remain `None`
-//!     in [`NativeFfmpeg::probe`] (never fabricated).
+//!     in [`crate::ffmpeg::native::NativeFfmpeg::probe`] (never fabricated).
 //!   - RTP network egress, hardware acceleration probing, and live bridge streaming
-//!     remain owned by [`super::Ffmpeg`].
+//!     remain owned by [`crate::ffmpeg::Ffmpeg`].
 use crate::core::{CancellationToken, Error, MediaTrack, Metadata, Result};
 use crate::ffmpeg::{
     AudioCodec, Container, StagedOutput, absolute_output, ensure_destination_missing, local_input,
