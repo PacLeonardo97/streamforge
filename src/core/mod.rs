@@ -53,6 +53,7 @@ pub enum Error {
 }
 /// A source location; URLs and magnets are intentionally not Debug formatted.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Source {
     /// Consumer-owned local file, never removed by the toolkit.
     Local(PathBuf),
@@ -60,6 +61,51 @@ pub enum Source {
     Http(url::Url),
     /// Magnet URI, subject to torrent discovery policy.
     Torrent(String),
+    /// Custom source routed deterministically by normalized lowercase scheme
+    /// to a consumer-registered [`SourceProvider`].
+    Custom {
+        /// Validated lowercase RFC 3986 scheme (excluding built-in `file`, `http`, `https`, `magnet`).
+        scheme: String,
+        /// Provider-interpreted resource identifier (never Debug-formatted to avoid leaking credentials).
+        uri: String,
+    },
+}
+impl Source {
+    /// Validate a custom provider scheme: 1..=64 ASCII chars matching
+    /// `[a-z][a-z0-9+.-]*`, and not a built-in scheme (`file`, `http`, `https`, `magnet`).
+    pub fn validate_custom_scheme(scheme: &str) -> Result<String> {
+        if scheme.is_empty() || scheme.len() > 64 {
+            return Err(Error::Invalid(
+                "custom source scheme must be 1..=64 characters".into(),
+            ));
+        }
+        let normalized = scheme.to_ascii_lowercase();
+        let mut bytes = normalized.bytes();
+        let first = bytes.next().unwrap_or(0);
+        if !first.is_ascii_lowercase()
+            || !bytes.all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+            })
+        {
+            return Err(Error::Invalid("invalid custom source scheme syntax".into()));
+        }
+        if matches!(normalized.as_str(), "file" | "http" | "https" | "magnet") {
+            return Err(Error::Invalid(
+                "cannot override built-in source scheme".into(),
+            ));
+        }
+        Ok(normalized)
+    }
+
+    /// Construct a validated [`Source::Custom`].
+    pub fn custom(scheme: impl AsRef<str>, uri: impl Into<String>) -> Result<Self> {
+        let scheme = Self::validate_custom_scheme(scheme.as_ref())?;
+        let uri = uri.into();
+        if uri.is_empty() {
+            return Err(Error::Invalid("custom source URI must not be empty".into()));
+        }
+        Ok(Self::Custom { scheme, uri })
+    }
 }
 /// Reader capabilities are established by the provider, not inferred from a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +115,90 @@ pub struct Capabilities {
     /// Known exact byte length, when available.
     pub length: Option<u64>,
 }
+/// Exact rational frame rate (`numerator / denominator` frames per second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRate {
+    /// Positive frame-rate numerator.
+    pub numerator: u32,
+    /// Positive frame-rate denominator.
+    pub denominator: u32,
+}
+impl FrameRate {
+    /// Construct a validated positive rational frame rate, rejecting zero values.
+    pub fn new(numerator: u32, denominator: u32) -> Option<Self> {
+        if numerator == 0 || denominator == 0 {
+            return None;
+        }
+        Some(Self {
+            numerator,
+            denominator,
+        })
+    }
+    /// Parse an FFmpeg/FFprobe rational string such as `"30000/1001"` or `"25"`.
+    /// Rejects `"0/0"`, zero numerators/denominators, negative values, and overflow.
+    pub fn parse_rational(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((num_str, den_str)) = trimmed.split_once('/') {
+            let num = num_str.trim().parse::<u32>().ok()?;
+            let den = den_str.trim().parse::<u32>().ok()?;
+            Self::new(num, den)
+        } else {
+            let num = trimmed.parse::<u32>().ok()?;
+            Self::new(num, 1)
+        }
+    }
+    /// Floating-point frames per second.
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.numerator) / f64::from(self.denominator)
+    }
+}
+/// Color and HDR signaling metadata for a video stream.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HdrMetadata {
+    /// Reported color transfer characteristic (for example `"smpte2084"`, `"arib-std-b67"`, `"bt709"`).
+    pub color_transfer: Option<String>,
+    /// Reported color primaries (for example `"bt2020"`, `"bt709"`).
+    pub color_primaries: Option<String>,
+    /// Reported color space / matrix coefficients (for example `"bt2020nc"`, `"bt709"`).
+    pub color_space: Option<String>,
+    /// `true` when the reported transfer characteristic indicates HDR (PQ `smpte2084` or HLG `arib-std-b67`).
+    pub is_hdr: bool,
+}
+impl HdrMetadata {
+    /// Build HDR metadata from optional color strings; returns `None` when all fields are absent.
+    pub fn from_color_fields(
+        color_transfer: Option<String>,
+        color_primaries: Option<String>,
+        color_space: Option<String>,
+    ) -> Option<Self> {
+        let clean = |v: Option<String>| {
+            v.map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        };
+        let color_transfer = clean(color_transfer);
+        let color_primaries = clean(color_primaries);
+        let color_space = clean(color_space);
+        if color_transfer.is_none() && color_primaries.is_none() && color_space.is_none() {
+            return None;
+        }
+        let is_hdr = color_transfer.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case("smpte2084") || t.eq_ignore_ascii_case("arib-std-b67")
+        });
+        Some(Self {
+            color_transfer,
+            color_primaries,
+            color_space,
+            is_hdr,
+        })
+    }
+}
 /// A media stream discovered by probing.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Unknown or unreported properties remain `None` rather than fabricated defaults.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MediaTrack {
     /// Stream index in the container.
     pub index: u32,
@@ -86,6 +214,20 @@ pub struct MediaTrack {
     pub sample_rate: Option<u32>,
     /// Audio channel count.
     pub channels: Option<u16>,
+    /// Rational video frame rate, when reported and valid.
+    pub frame_rate: Option<FrameRate>,
+    /// Stream bitrate in bits per second, when reported and positive.
+    pub bitrate: Option<u64>,
+    /// Video pixel format name (for example `"yuv420p"`, `"yuv420p10le"`).
+    pub pixel_format: Option<String>,
+    /// Stream language tag (for example `"eng"`, `"por"`), when reported.
+    pub language: Option<String>,
+    /// Codec profile name (for example `"High"`, `"Main 10"`, `"LC"`).
+    pub profile: Option<String>,
+    /// Video color/HDR signaling metadata, when reported.
+    pub hdr: Option<HdrMetadata>,
+    /// Audio channel layout name (for example `"stereo"`, `"5.1"`).
+    pub channel_layout: Option<String>,
 }
 /// Unified container metadata; unknown values stay unknown.
 #[derive(Debug, Clone, PartialEq)]

@@ -289,3 +289,135 @@ async fn expanded_events_shed_only_non_terminal_and_protect_terminal() {
     events.send(Event::Stopped, &cancel).await.unwrap();
     assert_eq!(rx.recv().await, Some(Event::Stopped));
 }
+
+#[test]
+fn frame_rate_and_hdr_metadata_validate_inputs_strictly() {
+    assert_eq!(
+        FrameRate::parse_rational("30000/1001"),
+        Some(FrameRate {
+            numerator: 30000,
+            denominator: 1001
+        })
+    );
+    assert_eq!(
+        FrameRate::parse_rational("25"),
+        Some(FrameRate {
+            numerator: 25,
+            denominator: 1
+        })
+    );
+    assert!((FrameRate::new(30000, 1001).unwrap().as_f64() - 29.97002997).abs() < 1e-4);
+    for invalid in ["", "0/0", "0/1", "24/0", "-24/1", "999999999999/1", "abc"] {
+        assert_eq!(FrameRate::parse_rational(invalid), None, "input={invalid}");
+    }
+
+    assert_eq!(HdrMetadata::from_color_fields(None, None, None), None);
+    assert_eq!(
+        HdrMetadata::from_color_fields(Some("unknown".into()), Some("".into()), None),
+        None
+    );
+    let pq = HdrMetadata::from_color_fields(
+        Some("smpte2084".into()),
+        Some("bt2020".into()),
+        Some("bt2020nc".into()),
+    )
+    .unwrap();
+    assert!(pq.is_hdr);
+    let hlg = HdrMetadata::from_color_fields(Some("arib-std-b67".into()), None, None).unwrap();
+    assert!(hlg.is_hdr);
+    let sdr =
+        HdrMetadata::from_color_fields(Some("bt709".into()), Some("bt709".into()), None).unwrap();
+    assert!(!sdr.is_hdr);
+}
+
+#[tokio::test]
+async fn custom_source_provider_registers_deterministically_and_preserves_security() {
+    struct MemoryProvider {
+        payload: Vec<u8>,
+    }
+    impl SourceProvider for MemoryProvider {
+        fn open<'a>(&'a self, source: &'a Source, cancel: &'a CancellationToken) -> OpenFuture<'a> {
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Source::Custom { scheme, uri } = source else {
+                    return Err(Error::Unsupported("custom memory source only"));
+                };
+                if scheme != "mem" || uri.is_empty() {
+                    return Err(Error::Invalid("unexpected memory source".into()));
+                }
+                let cursor = std::io::Cursor::new(self.payload.clone());
+                let len = self.payload.len() as u64;
+                Ok(OpenedSource {
+                    reader: Reader::Seekable(Box::new(cursor)),
+                    capabilities: Capabilities {
+                        seekable: true,
+                        length: Some(len),
+                    },
+                })
+            })
+        }
+    }
+
+    let provider = Arc::new(MemoryProvider {
+        payload: b"custom-provider-bytes".to_vec(),
+    });
+
+    // Reject shadowing built-in schemes and invalid syntax.
+    for forbidden in ["http", "HTTPS", "file", "magnet", "", "1bad", "bad_scheme"] {
+        assert!(matches!(
+            streamforge_rs::StreamForge::builder().register_provider(forbidden, provider.clone()),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    // Reject duplicate registration.
+    assert!(matches!(
+        streamforge_rs::StreamForge::builder()
+            .register_provider("mem", provider.clone())
+            .unwrap()
+            .register_provider("MEM", provider.clone()),
+        Err(Error::Invalid(_))
+    ));
+
+    let toolkit = streamforge_rs::StreamForge::builder()
+        .register_provider("mem", provider)
+        .unwrap()
+        .build();
+    assert_eq!(toolkit.custom_provider_schemes(), vec!["mem"]);
+
+    let cancel = CancellationToken::new();
+    let src = Source::custom("MEM", "item-1").unwrap();
+    let opened = toolkit.open(&src, &cancel).await.unwrap();
+    assert!(opened.capabilities.seekable);
+    assert_eq!(opened.capabilities.length, Some(21));
+    let Reader::Seekable(mut reader) = opened.reader else {
+        panic!("expected seekable custom reader");
+    };
+    reader.seek(std::io::SeekFrom::Start(7)).await.unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"provider-bytes");
+
+    // Unregistered custom scheme fails explicitly without fallback.
+    let unknown = Source::custom("other", "x").unwrap();
+    assert!(matches!(
+        toolkit.open(&unknown, &cancel).await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Built-in HTTP without configured HTTP provider never falls back to custom providers.
+    let http_src = Source::Http("http://127.0.0.1:80/test".parse().unwrap());
+    assert!(matches!(
+        toolkit.open(&http_src, &cancel).await,
+        Err(Error::Unsupported(_))
+    ));
+
+    // Cancellation propagates before and during provider open.
+    cancel.cancel();
+    assert!(matches!(
+        toolkit.open(&src, &cancel).await,
+        Err(Error::Cancelled)
+    ));
+}

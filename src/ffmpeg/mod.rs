@@ -2,7 +2,7 @@
 //! Inputs are local files, owned bridges or borrowed sequential readers. Network
 //! sources must be opened through a policy-enforcing provider/bridge before
 //! passing their bytes to a media pipeline.
-use crate::core::{CancellationToken, Error, MediaTrack, Metadata, Result};
+use crate::core::{CancellationToken, Error, FrameRate, HdrMetadata, MediaTrack, Metadata, Result};
 use serde::Deserialize;
 use std::{
     ffi::{OsStr, OsString},
@@ -638,14 +638,63 @@ impl Ffmpeg {
             tracks: probe
                 .streams
                 .into_iter()
-                .map(|s| MediaTrack {
-                    index: s.index,
-                    codec: s.codec_name,
-                    kind: s.codec_type.unwrap_or_else(|| "unknown".into()),
-                    width: s.width,
-                    height: s.height,
-                    sample_rate: s.sample_rate.and_then(|r| r.parse().ok()),
-                    channels: s.channels,
+                .map(|s| {
+                    let frame_rate = s
+                        .avg_frame_rate
+                        .as_deref()
+                        .and_then(FrameRate::parse_rational)
+                        .or_else(|| {
+                            s.r_frame_rate
+                                .as_deref()
+                                .and_then(FrameRate::parse_rational)
+                        });
+                    let bitrate = s
+                        .bit_rate
+                        .as_deref()
+                        .and_then(|b| b.trim().parse::<u64>().ok())
+                        .filter(|&b| b > 0);
+                    let pixel_format = s
+                        .pix_fmt
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                    let language = s.tags.as_ref().and_then(|tags| {
+                        tags.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                            .map(|(_, v)| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                    });
+                    let profile = s
+                        .profile
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                    let hdr = HdrMetadata::from_color_fields(
+                        s.color_transfer,
+                        s.color_primaries,
+                        s.color_space,
+                    );
+                    let channel_layout = s
+                        .channel_layout
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("unknown"));
+                    MediaTrack {
+                        index: s.index,
+                        codec: s.codec_name,
+                        kind: s.codec_type.unwrap_or_else(|| "unknown".into()),
+                        width: s.width.filter(|&w| w > 0),
+                        height: s.height.filter(|&h| h > 0),
+                        sample_rate: s
+                            .sample_rate
+                            .and_then(|r| r.trim().parse::<u32>().ok())
+                            .filter(|&r| r > 0),
+                        channels: s.channels.filter(|&c| c > 0),
+                        frame_rate,
+                        bitrate,
+                        pixel_format,
+                        language,
+                        profile,
+                        hdr,
+                        channel_layout,
+                    }
                 })
                 .collect(),
         })
@@ -1372,6 +1421,16 @@ struct ProbeStream {
     height: Option<u32>,
     sample_rate: Option<String>,
     channels: Option<u16>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    bit_rate: Option<String>,
+    pix_fmt: Option<String>,
+    profile: Option<String>,
+    channel_layout: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
+    tags: Option<std::collections::HashMap<String, String>>,
 }
 
 /// One RTP destination. This is explicit consumer-controlled network egress.

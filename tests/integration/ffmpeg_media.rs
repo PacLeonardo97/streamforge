@@ -1098,3 +1098,79 @@ async fn unavailable_encoder_retries_once_and_invalid_input_never_converts() {
     );
     assert!(!tokio::fs::try_exists(&rejected).await.unwrap());
 }
+
+#[tokio::test]
+async fn probe_populates_extended_media_track_metadata_and_hdr_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("extended-meta.mkv");
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-x264-params",
+            "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-b:v",
+            "200k",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=por",
+            "-metadata:s:v:0",
+            "language=eng",
+        ])
+        .arg(&input)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "ffmpeg fixture generation failed");
+
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let cancel = CancellationToken::new();
+    let meta = api.probe(&input, &cancel).await.unwrap();
+    let video = meta.tracks.iter().find(|t| t.kind == "video").unwrap();
+    assert_eq!(video.width, Some(160));
+    assert_eq!(video.height, Some(120));
+    assert_eq!(
+        video.frame_rate,
+        Some(streamforge_rs::FrameRate {
+            numerator: 25,
+            denominator: 1
+        })
+    );
+    assert_eq!(video.pixel_format.as_deref(), Some("yuv420p"));
+    assert_eq!(video.profile.as_deref(), Some("High"));
+    assert_eq!(video.language.as_deref(), Some("eng"));
+    let hdr = video.hdr.as_ref().expect("HDR metadata must be mapped");
+    assert!(hdr.is_hdr);
+    assert_eq!(hdr.color_transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(hdr.color_primaries.as_deref(), Some("bt2020"));
+
+    let audio = meta.tracks.iter().find(|t| t.kind == "audio").unwrap();
+    assert_eq!(audio.channels, Some(2));
+    assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+    assert_eq!(audio.language.as_deref(), Some("por"));
+    assert_eq!(audio.hdr, None);
+}

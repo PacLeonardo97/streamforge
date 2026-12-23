@@ -28,6 +28,8 @@ pub mod torrent;
 /// Generic bounded WebRTC publisher.
 #[cfg(feature = "webrtc")]
 pub mod webrtc;
+const MAX_CUSTOM_PROVIDERS: usize = 64;
+
 /// Ergonomic backend configuration. Unconfigured backends return explicit errors.
 #[derive(Default)]
 pub struct Builder {
@@ -37,6 +39,7 @@ pub struct Builder {
     ffmpeg: Option<ffmpeg::Ffmpeg>,
     #[cfg(feature = "torrent")]
     torrent: Option<torrent::Engine>,
+    custom_providers: std::collections::BTreeMap<String, std::sync::Arc<dyn SourceProvider>>,
 }
 impl Builder {
     /// Configure an allowlisted HTTP(S) provider. Errors report invalid limits or TLS setup.
@@ -57,6 +60,28 @@ impl Builder {
         self.torrent = Some(torrent::Engine::new(config)?);
         Ok(self)
     }
+    /// Register a custom [`SourceProvider`] for a validated lowercase scheme.
+    ///
+    /// Built-in schemes (`file`, `http`, `https`, `magnet`) cannot be overridden,
+    /// duplicate schemes are rejected explicitly, and at most 64 custom providers
+    /// may be registered.
+    pub fn register_provider(
+        mut self,
+        scheme: impl AsRef<str>,
+        provider: std::sync::Arc<dyn SourceProvider>,
+    ) -> Result<Self> {
+        let normalized = Source::validate_custom_scheme(scheme.as_ref())?;
+        if self.custom_providers.contains_key(&normalized) {
+            return Err(Error::Invalid(format!(
+                "duplicate custom source provider for scheme '{normalized}'"
+            )));
+        }
+        if self.custom_providers.len() >= MAX_CUSTOM_PROVIDERS {
+            return Err(Error::Exhausted("custom source providers"));
+        }
+        self.custom_providers.insert(normalized, provider);
+        Ok(self)
+    }
     /// Finish configuration without network activity or starting processes.
     pub fn build(self) -> StreamForge {
         StreamForge { config: self }
@@ -72,9 +97,21 @@ impl StreamForge {
     pub fn builder() -> Builder {
         Builder::default()
     }
-    /// Open a local file or configured HTTP(S) source. Torrent sources require
-    /// explicit metadata/file selection through the torrent backend.
+    /// Return registered custom source provider schemes in deterministic sorted order.
+    pub fn custom_provider_schemes(&self) -> Vec<&str> {
+        self.config
+            .custom_providers
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+    /// Open a local file, configured HTTP(S) source, or registered custom source.
+    /// Torrent sources require explicit metadata/file selection through the torrent backend.
+    /// Built-in sources never fall back to custom providers.
     pub async fn open(&self, source: &Source, cancel: &CancellationToken) -> Result<OpenedSource> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let _ = &self.config;
         match source {
             Source::Local(_) => LocalProvider.open(source, cancel).await,
@@ -86,6 +123,17 @@ impl StreamForge {
                     .ok_or(Error::Unsupported("HTTP provider is not configured"))?
                     .open(source, cancel)
                     .await
+            }
+            Source::Custom { scheme, .. } => {
+                let normalized = Source::validate_custom_scheme(scheme)?;
+                let provider =
+                    self.config
+                        .custom_providers
+                        .get(&normalized)
+                        .ok_or(Error::Unsupported(
+                            "no custom provider registered for source scheme",
+                        ))?;
+                provider.open(source, cancel).await
             }
             _ => Err(Error::Unsupported(
                 "source requires an explicitly configured provider",
