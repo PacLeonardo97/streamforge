@@ -975,8 +975,38 @@ impl Ffmpeg {
         options.validate()?;
         let input = local_input(input).await?;
 
-        self.pcm_stream_input((input.into_os_string(), "file,pipe"), options, sink, cancel)
-            .await
+        self.pcm_stream_input(
+            (input.into_os_string(), "file,pipe"),
+            options,
+            sink,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    /// Decode a local file incrementally into a caller-owned sink while emitting
+    /// bounded [`crate::core::Event::Started`], [`crate::core::Event::Progress`],
+    /// [`crate::core::Event::Failed`], and [`crate::core::Event::Stopped`] events.
+    pub async fn pcm_stream_with_events(
+        &self,
+        input: &Path,
+        options: PcmStreamConfig,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        events: &crate::core::Events,
+        cancel: &CancellationToken,
+    ) -> Result<PcmStreamStats> {
+        options.validate()?;
+        let input = local_input(input).await?;
+
+        self.pcm_stream_input(
+            (input.into_os_string(), "file,pipe"),
+            options,
+            sink,
+            Some(events),
+            cancel,
+        )
+        .await
     }
 
     /// Decode a library-owned HTTP bridge incrementally into a sink.
@@ -992,8 +1022,14 @@ impl Ffmpeg {
         sink: &mut (impl tokio::io::AsyncWrite + Unpin),
         cancel: &CancellationToken,
     ) -> Result<PcmStreamStats> {
-        self.pcm_stream_input((bridge.url().into(), "http,tcp"), options, sink, cancel)
-            .await
+        self.pcm_stream_input(
+            (bridge.url().into(), "http,tcp"),
+            options,
+            sink,
+            None,
+            cancel,
+        )
+        .await
     }
 
     async fn pcm_stream_input(
@@ -1001,6 +1037,7 @@ impl Ffmpeg {
         (input, protocols): (OsString, &str),
         options: PcmStreamConfig,
         sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        events: Option<&crate::core::Events>,
         cancel: &CancellationToken,
     ) -> Result<PcmStreamStats> {
         let frame_bytes = options.validate()?;
@@ -1009,6 +1046,10 @@ impl Ffmpeg {
 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+
+        if let Some(events) = events {
+            let _ = events.try_send(crate::core::Event::Started);
         }
 
         let mut args = words(&[
@@ -1061,7 +1102,9 @@ impl Ffmpeg {
                 sink,
                 options.chunk_bytes,
                 frame_bytes,
+                options.sample_rate,
                 self.config.timeout,
+                events,
             ),
             self.config.timeout,
             self.config.stderr_bytes,
@@ -1070,6 +1113,25 @@ impl Ffmpeg {
         )
         .await;
         child.finish(&result, false);
+        if let Some(events) = events {
+            match &result {
+                Ok(_) => {
+                    let _ = events.send(crate::core::Event::Stopped, cancel).await;
+                }
+                Err(err) => {
+                    let _ = events
+                        .send(
+                            crate::core::Event::Failed(crate::core::FailureEvent {
+                                category: crate::core::FailureCategory::from_error(err),
+                                message: err.to_string(),
+                                terminal: true,
+                            }),
+                            cancel,
+                        )
+                        .await;
+                }
+            }
+        }
         result
     }
 
@@ -1096,7 +1158,9 @@ async fn forward_pcm(
     sink: &mut (impl tokio::io::AsyncWrite + Unpin),
     chunk_bytes: usize,
     frame_bytes: usize,
+    sample_rate: u32,
     timeout: Duration,
+    events: Option<&crate::core::Events>,
 ) -> Result<PcmStreamStats> {
     use tokio::io::AsyncWriteExt;
 
@@ -1151,6 +1215,19 @@ async fn forward_pcm(
         delivered = delivered
             .checked_add(aligned as u64)
             .ok_or(Error::Exhausted("PCM stream length"))?;
+
+        if let Some(events) = events {
+            let frames = delivered / frame_bytes as u64;
+            let nanos = u128::from(frames)
+                .saturating_mul(1_000_000_000)
+                .checked_div(u128::from(sample_rate))
+                .and_then(|ns| u64::try_from(ns).ok());
+            let _ = events.try_send(crate::core::Event::Progress(crate::core::ProgressEvent {
+                position: nanos.map(Duration::from_nanos),
+                duration: None,
+                bytes_processed: delivered,
+            }));
+        }
 
         buffer.copy_within(aligned..pending, 0);
         pending -= aligned;

@@ -320,6 +320,40 @@ impl RecoveryPolicy {
 pub async fn recover<T, F, Fut>(
     policy: RecoveryPolicy,
     cancel: &CancellationToken,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut(u8, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    recover_inner(policy, None, cancel, operation).await
+}
+
+/// Retry an explicitly replay-safe operation after a timeout while emitting
+/// real [`crate::core::Event::Recovery`] and [`crate::core::Event::Failed`]
+/// observations to `events`.
+///
+/// Non-terminal recovery scheduling uses [`crate::core::Events::try_send`] so
+/// slow consumers cannot stall recovery; terminal failures use lossless
+/// [`crate::core::Events::send`] bounded by `cancel` (ignoring a closed
+/// receiver so the underlying error is preserved).
+pub async fn recover_with_events<T, F, Fut>(
+    policy: RecoveryPolicy,
+    events: &crate::core::Events,
+    cancel: &CancellationToken,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut(u8, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    recover_inner(policy, Some(events), cancel, operation).await
+}
+
+async fn recover_inner<T, F, Fut>(
+    policy: RecoveryPolicy,
+    events: Option<&crate::core::Events>,
+    cancel: &CancellationToken,
     mut operation: F,
 ) -> Result<T>
 where
@@ -356,7 +390,30 @@ where
         };
 
         match result {
+            Ok(value) => {
+                if attempt > 1
+                    && let Some(events) = events
+                {
+                    let _ =
+                        events.try_send(crate::core::Event::Recovery(crate::core::RecoveryEvent {
+                            attempt: u32::from(attempt),
+                            max_attempts: Some(u32::from(policy.max_attempts)),
+                            reason: "retry succeeded after timeout".into(),
+                            recovered: true,
+                        }));
+                }
+                return Ok(value);
+            }
             Err(Error::Timeout) if attempt < policy.max_attempts => {
+                if let Some(events) = events {
+                    let _ =
+                        events.try_send(crate::core::Event::Recovery(crate::core::RecoveryEvent {
+                            attempt: u32::from(attempt),
+                            max_attempts: Some(u32::from(policy.max_attempts)),
+                            reason: "operation timed out; scheduling retry".into(),
+                            recovered: false,
+                        }));
+                }
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
@@ -367,7 +424,17 @@ where
 
                 delay = delay.saturating_mul(2).min(policy.max_delay);
             }
-            result => return result,
+            Err(err) => {
+                if let Some(events) = events {
+                    let event = crate::core::Event::Failed(crate::core::FailureEvent {
+                        category: crate::core::FailureCategory::from_error(&err),
+                        message: err.to_string(),
+                        terminal: true,
+                    });
+                    let _ = events.send(event, cancel).await;
+                }
+                return Err(err);
+            }
         }
     }
 

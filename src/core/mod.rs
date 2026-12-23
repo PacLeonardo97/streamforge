@@ -3,6 +3,7 @@
 //! Budgets account for logical reservations, not process RSS. Dropping a session
 //! cancels it; call [`Session::shutdown`] to join tasks and observe failures.
 use std::{
+    collections::VecDeque,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -10,6 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
@@ -189,19 +191,142 @@ impl Drop for Reservation {
         self.budget.0.used.fetch_sub(self.amount, Ordering::AcqRel);
     }
 }
-/// Bounded lifecycle events. Terminal operation errors also return directly.
+/// Safe, finite failure categories for [`FailureEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureCategory {
+    /// Invalid input or configuration.
+    Invalid,
+    /// Resource budget exhausted.
+    Exhausted,
+    /// Cooperative cancellation.
+    Cancelled,
+    /// Deadline or inactivity timeout.
+    Timeout,
+    /// Unsupported operation or unconfigured backend.
+    Unsupported,
+    /// Filesystem or transport I/O error.
+    Io,
+    /// Upstream media or transport provider error.
+    Provider,
+    /// Owned background task failure or panic.
+    Task,
+}
+impl FailureCategory {
+    /// Map a toolkit [`Error`] into its finite failure category.
+    pub fn from_error(error: &Error) -> Self {
+        match error {
+            Error::Invalid(_) => Self::Invalid,
+            Error::Exhausted(_) => Self::Exhausted,
+            Error::Cancelled => Self::Cancelled,
+            Error::Timeout => Self::Timeout,
+            Error::Unsupported(_) => Self::Unsupported,
+            Error::Io(_) => Self::Io,
+            Error::Provider(_) => Self::Provider,
+            Error::Task => Self::Task,
+        }
+    }
+}
+/// Buffering observation emitted when a reader or pipeline tracks buffered bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferingEvent {
+    /// Currently buffered bytes available for immediate consumption.
+    pub buffered_bytes: u64,
+    /// Target buffer threshold in bytes, when configured or known.
+    pub target_bytes: Option<u64>,
+    /// Whether the buffer currently meets the readiness threshold.
+    pub ready: bool,
+}
+/// Media or byte progress observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    /// Media presentation position, when observed by the backend.
+    pub position: Option<Duration>,
+    /// Known total media duration, when available.
+    pub duration: Option<Duration>,
+    /// Cumulative payload bytes processed so far.
+    pub bytes_processed: u64,
+}
+/// Recovery attempt or completion observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEvent {
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// Configured maximum attempts, when bounded.
+    pub max_attempts: Option<u32>,
+    /// Short, credential-free diagnostic reason.
+    pub reason: String,
+    /// `true` when recovery succeeded; `false` when a retry is being scheduled.
+    pub recovered: bool,
+}
+/// Failure observation emitted by a backend or session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureEvent {
+    /// Finite error category.
+    pub category: FailureCategory,
+    /// Credential-free diagnostic summary.
+    pub message: String,
+    /// Whether this failure terminated the operation.
+    pub terminal: bool,
+}
+/// Quality adaptation observation emitted when an encoder or policy changes quality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityChangeEvent {
+    /// Previous target video bitrate in bits per second, when known.
+    pub previous_bitrate_bps: Option<u64>,
+    /// New target video bitrate in bits per second, when applicable.
+    pub bitrate_bps: Option<u64>,
+    /// Output width in pixels, when applicable.
+    pub width: Option<u32>,
+    /// Output height in pixels, when applicable.
+    pub height: Option<u32>,
+    /// Short reason for the quality transition.
+    pub reason: String,
+}
+/// Bounded lifecycle events. Terminal operation errors also return directly.
+///
+/// Marked `#[non_exhaustive]` so future lifecycle events can be added without
+/// breaking downstream matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// Work started.
     Started,
-    /// A source seek completed.
+    /// A source seek completed at the given byte offset.
     Seeked(u64),
+    /// Buffering state updated.
+    Buffering(BufferingEvent),
+    /// Processing or playback progress advanced.
+    Progress(ProgressEvent),
+    /// A bounded recovery attempt was scheduled or succeeded.
+    Recovery(RecoveryEvent),
+    /// An operation or stage failed.
+    Failed(FailureEvent),
+    /// Output quality parameters changed.
+    QualityChanged(QualityChangeEvent),
     /// Work finished and resources were released.
     Stopped,
 }
+impl Event {
+    /// Returns `true` for terminal lifecycle events that must never be silently dropped.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Stopped | Self::Failed(FailureEvent { terminal: true, .. })
+        )
+    }
+}
 /// Cancellation-aware bounded event sender.
+///
+/// Uses a bounded Tokio channel. [`Self::send`] applies lossless backpressure
+/// until capacity is available or cancellation fires. [`Self::try_send`] sheds
+/// only non-terminal events when full and records every shed event in
+/// [`Self::dropped_non_terminal`]; terminal events are never silently dropped.
 #[derive(Clone)]
-pub struct Events(mpsc::Sender<Event>);
+pub struct Events {
+    tx: mpsc::Sender<Event>,
+    dropped_non_terminal: Arc<AtomicU64>,
+}
 impl Events {
     /// Create a bounded queue. Zero capacity returns a configuration error.
     pub fn channel(capacity: usize) -> Result<(Self, mpsc::Receiver<Event>)> {
@@ -209,14 +334,47 @@ impl Events {
             return Err(Error::Invalid("event capacity must be positive".into()));
         }
         let (tx, rx) = mpsc::channel(capacity);
-        Ok((Self(tx), rx))
+        Ok((
+            Self {
+                tx,
+                dropped_non_terminal: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        ))
     }
     /// Wait for capacity or cancellation; receiver closure is an explicit error.
     pub async fn send(&self, event: Event, cancel: &CancellationToken) -> Result<()> {
         tokio::select! { biased;
             () = cancel.cancelled() => Err(Error::Cancelled),
-            result = self.0.send(event) => result.map_err(|_| Error::Unsupported("event receiver closed"))
+            result = self.tx.send(event) => result.map_err(|_| Error::Unsupported("event receiver closed"))
         }
+    }
+    /// Attempt to enqueue an event without waiting.
+    ///
+    /// When the bounded queue is full:
+    /// - Non-terminal events are shed, [`Self::dropped_non_terminal`] is incremented,
+    ///   and `Ok(false)` is returned.
+    /// - Terminal events are never silently dropped and return `Err(Error::Exhausted)`.
+    pub fn try_send(&self, event: Event) -> Result<bool> {
+        let terminal = event.is_terminal();
+        match self.tx.try_send(event) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(Error::Unsupported("event receiver closed"))
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if terminal {
+                    Err(Error::Exhausted("event queue full for terminal event"))
+                } else {
+                    self.dropped_non_terminal.fetch_add(1, Ordering::Relaxed);
+                    Ok(false)
+                }
+            }
+        }
+    }
+    /// Total number of non-terminal events shed by [`Self::try_send`] due to backpressure.
+    pub fn dropped_non_terminal(&self) -> u64 {
+        self.dropped_non_terminal.load(Ordering::Relaxed)
     }
 }
 /// Run a future under an operation deadline and cooperative cancellation.
@@ -234,10 +392,39 @@ pub async fn bounded<T>(
         result = tokio::time::timeout_at(end, work) => result.map_err(|_| Error::Timeout)?
     }
 }
-/// Owns a bounded number of tasks and their cancellation tree.
+const MAX_SESSION_RECORDED_ERRORS: usize = 64;
+
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+    fn handle_mut(&mut self) -> Option<&mut JoinHandle<T>> {
+        self.0.as_mut()
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Owns a bounded number of active tasks and their cancellation tree.
+///
+/// Completed tasks are reaped automatically on [`Self::spawn`] and explicitly
+/// via [`Self::reap`], so `max_tasks` bounds concurrent active tasks rather
+/// than the lifetime total. Task failures and panics are preserved in a bounded
+/// queue so history never grows without limit.
 pub struct Session {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<Result<()>>>,
+    errors: VecDeque<Error>,
+    dropped_errors: u64,
     max_tasks: usize,
 }
 impl Session {
@@ -246,6 +433,8 @@ impl Session {
         Self {
             cancel: CancellationToken::new(),
             tasks: Vec::new(),
+            errors: VecDeque::new(),
+            dropped_errors: 0,
             max_tasks,
         }
     }
@@ -253,13 +442,62 @@ impl Session {
     pub fn token(&self) -> CancellationToken {
         self.cancel.child_token()
     }
-    /// Spawn admitted work. Completed handles are retained until shutdown.
+    fn record_error(&mut self, error: Error) {
+        if self.errors.len() < MAX_SESSION_RECORDED_ERRORS {
+            self.errors.push_back(error);
+        } else {
+            self.dropped_errors = self.dropped_errors.saturating_add(1);
+        }
+    }
+    /// Reap all completed task handles, freeing active slots and preserving
+    /// any task errors or panics in the bounded error queue.
+    ///
+    /// Returns the number of completed tasks reaped.
+    pub fn reap(&mut self) -> usize {
+        let mut reaped = 0usize;
+        let mut idx = 0usize;
+        let mut cx = Context::from_waker(Waker::noop());
+        while idx < self.tasks.len() {
+            if self.tasks[idx].is_finished() {
+                match Pin::new(&mut self.tasks[idx]).poll(&mut cx) {
+                    Poll::Ready(join_result) => {
+                        self.tasks.swap_remove(idx);
+                        reaped += 1;
+                        let outcome = join_result.map_err(|_| Error::Task).and_then(|r| r);
+                        if let Err(err) = outcome {
+                            self.record_error(err);
+                        }
+                        continue;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            idx += 1;
+        }
+        reaped
+    }
+    /// Reap completed tasks and return the current number of active tasks.
+    pub fn active_tasks(&mut self) -> usize {
+        self.reap();
+        self.tasks.len()
+    }
+    /// Drain all errors recorded from previously reaped tasks.
+    pub fn take_errors(&mut self) -> Vec<Error> {
+        self.reap();
+        self.errors.drain(..).collect()
+    }
+    /// Number of reaped task errors discarded because the bounded error queue was full.
+    pub fn dropped_errors(&self) -> u64 {
+        self.dropped_errors
+    }
+    /// Spawn admitted work after reaping any completed tasks to reclaim slots.
     /// Returns exhaustion before spawning; tasks must observe the supplied token.
     pub fn spawn<F, Fut>(&mut self, work: F) -> Result<()>
     where
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
+        self.reap();
         if self.tasks.len() >= self.max_tasks {
             return Err(Error::Exhausted("session tasks"));
         }
@@ -268,18 +506,31 @@ impl Session {
     }
     /// Cancel, await all work, abort unresponsive tasks at the shared deadline,
     /// and return the first task failure or timeout. All handles are joined.
+    ///
+    /// If the returned future is dropped before completion, both the currently
+    /// awaited task and all remaining owned tasks are cancelled and aborted so
+    /// no tasks are left detached.
     pub async fn shutdown(mut self, timeout: Duration) -> Result<()> {
+        self.reap();
         self.cancel.cancel();
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| Error::Invalid("shutdown deadline exceeds clock range".into()))?;
-        let mut error = None;
-        for mut task in self.tasks.drain(..) {
-            let result = match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(result) => result.map_err(|_| Error::Task).and_then(|r| r),
+        let mut error = self.errors.pop_front();
+        while let Some(task) = self.tasks.pop() {
+            let mut guard = AbortOnDrop::new(task);
+            let Some(handle) = guard.handle_mut() else {
+                continue;
+            };
+            let result = match tokio::time::timeout_at(deadline, &mut *handle).await {
+                Ok(result) => {
+                    guard.disarm();
+                    result.map_err(|_| Error::Task).and_then(|r| r)
+                }
                 Err(_) => {
-                    task.abort();
-                    let _ = task.await;
+                    handle.abort();
+                    let _ = handle.await;
+                    guard.disarm();
                     Err(Error::Timeout)
                 }
             };

@@ -131,3 +131,161 @@ async fn oversized_deadlines_return_errors_without_panicking() {
         Err(Error::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn session_reaps_completed_tasks_and_reuses_active_slots() {
+    let mut session = Session::new(2);
+    for iteration in 0..8 {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        session
+            .spawn(move |_| async move {
+                let _ = done_tx.send(iteration);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(done_rx.await.unwrap(), iteration);
+        tokio::task::yield_now().await;
+        // Wait until the spawned task has finished so reap can reclaim its slot.
+        for _ in 0..64 {
+            if session.active_tasks() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.active_tasks(), 0);
+    }
+    session.shutdown(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_preserves_reaped_errors_and_panics_with_bounded_history() {
+    let mut session = Session::new(1);
+    for i in 0..80u32 {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        session
+            .spawn(move |_| async move {
+                let _ = done_tx.send(());
+                if i == 0 {
+                    panic!("intentional test panic");
+                }
+                Err(Error::Invalid(format!("err-{i}")))
+            })
+            .unwrap();
+        let _ = done_rx.await;
+        for _ in 0..128 {
+            if session.active_tasks() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    let errors = session.take_errors();
+    assert_eq!(errors.len(), 64);
+    assert!(matches!(errors[0], Error::Task));
+    assert_eq!(session.dropped_errors(), 16);
+    session.shutdown(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_session_shutdown_leaves_no_detached_tasks() {
+    let budget = Budget::new("detached-check", 2);
+    let mut session = Session::new(2);
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    let p1 = budget.reserve(1).unwrap();
+    let p2 = budget.reserve(1).unwrap();
+    session
+        .spawn(move |_| async move {
+            let _permit = p1;
+            let _ = tx1.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+        .unwrap();
+    session
+        .spawn(move |_| async move {
+            let _permit = p2;
+            let _ = tx2.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+        .unwrap();
+    rx1.await.unwrap();
+    rx2.await.unwrap();
+    assert_eq!(budget.used(), 2);
+
+    // Cancel the shutdown future itself before its timeout elapses.
+    let shutdown_fut = session.shutdown(Duration::from_secs(30));
+    let _ = tokio::time::timeout(Duration::from_millis(20), shutdown_fut).await;
+
+    // Both tasks must have been aborted when the shutdown future dropped.
+    for _ in 0..100 {
+        if budget.used() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn expanded_events_shed_only_non_terminal_and_protect_terminal() {
+    let (events, mut rx) = Events::channel(1).unwrap();
+    let cancel = CancellationToken::new();
+
+    // Fill the single slot with a buffering event.
+    assert!(
+        events
+            .try_send(Event::Buffering(BufferingEvent {
+                buffered_bytes: 1024,
+                target_bytes: Some(4096),
+                ready: false,
+            }))
+            .unwrap()
+    );
+    // Additional non-terminal progress event is shed, not silently ignored.
+    assert!(
+        !events
+            .try_send(Event::Progress(ProgressEvent {
+                position: Some(Duration::from_millis(500)),
+                duration: Some(Duration::from_secs(10)),
+                bytes_processed: 2048,
+            }))
+            .unwrap()
+    );
+    assert_eq!(events.dropped_non_terminal(), 1);
+
+    // Terminal events must NEVER be silently dropped by try_send.
+    assert!(matches!(
+        events.try_send(Event::Stopped),
+        Err(Error::Exhausted(_))
+    ));
+    assert!(matches!(
+        events.try_send(Event::Failed(FailureEvent {
+            category: FailureCategory::Timeout,
+            message: "timed out".into(),
+            terminal: true,
+        })),
+        Err(Error::Exhausted(_))
+    ));
+    assert_eq!(events.dropped_non_terminal(), 1);
+
+    // Drain slot and verify lossless terminal send succeeds.
+    assert!(matches!(rx.recv().await, Some(Event::Buffering(_))));
+    events
+        .send(
+            Event::QualityChanged(QualityChangeEvent {
+                previous_bitrate_bps: Some(2_000_000),
+                bitrate_bps: Some(1_200_000),
+                width: Some(1280),
+                height: Some(720),
+                reason: "congestion".into(),
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rx.recv().await, Some(Event::QualityChanged(_))));
+    events.send(Event::Stopped, &cancel).await.unwrap();
+    assert_eq!(rx.recv().await, Some(Event::Stopped));
+}

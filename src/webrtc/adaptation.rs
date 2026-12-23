@@ -260,6 +260,38 @@ impl Policy {
         ) as u32;
         Ok((bitrate != current_bitrate).then_some(Action::Bitrate(bitrate)))
     }
+
+    /// Observe authenticated feedback like [`Self::observe`] and emit a real
+    /// [`crate::core::Event::QualityChanged`] to `events` whenever a bitrate
+    /// transition is proposed. Uses [`crate::core::Events::try_send`] so slow
+    /// event consumers never stall RTCP feedback handling.
+    pub fn observe_with_events(
+        &mut self,
+        event: &FeedbackEvent,
+        now: Instant,
+        current_bitrate: u32,
+        active_viewers: &[u64],
+        events: &crate::core::Events,
+    ) -> Result<Option<Action>> {
+        let action = self.observe(event, now, current_bitrate, active_viewers)?;
+        if let Some(Action::Bitrate(next_bitrate)) = action {
+            let reason = if next_bitrate < current_bitrate {
+                "receiver feedback requested bitrate decrease"
+            } else {
+                "sustained healthy receiver reports allowed bitrate increase"
+            };
+            let _ = events.try_send(crate::core::Event::QualityChanged(
+                crate::core::QualityChangeEvent {
+                    previous_bitrate_bps: Some(u64::from(current_bitrate)),
+                    bitrate_bps: Some(u64::from(next_bitrate)),
+                    width: None,
+                    height: None,
+                    reason: reason.into(),
+                },
+            ));
+        }
+        Ok(action)
+    }
 }
 
 fn elapsed(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
