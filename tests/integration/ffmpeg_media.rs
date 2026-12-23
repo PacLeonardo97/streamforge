@@ -433,7 +433,22 @@ async fn h264_aac_and_stream_copy_use_real_containers() {
     options.volume = None;
     api.convert(&mp4, &remux, &options, &cancel).await.unwrap();
     let copied = api.probe(&remux, &cancel).await.unwrap();
-    assert_eq!(metadata.tracks, copied.tracks);
+    // MP4 reports per-stream bitrate while Matroska stream-copy omits it;
+    // all other track properties must match identically across remux.
+    let strip_container_bitrate = |tracks: &[streamforge_rs::MediaTrack]| {
+        tracks
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.bitrate = None;
+                t
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strip_container_bitrate(&metadata.tracks),
+        strip_container_bitrate(&copied.tracks)
+    );
 }
 
 #[tokio::test]

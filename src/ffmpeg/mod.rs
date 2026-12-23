@@ -661,7 +661,11 @@ impl Ffmpeg {
                         tags.iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("language"))
                             .map(|(_, v)| v.trim().to_string())
-                            .filter(|v| !v.is_empty())
+                            .filter(|v| {
+                                !v.is_empty()
+                                    && !v.eq_ignore_ascii_case("und")
+                                    && !v.eq_ignore_ascii_case("unknown")
+                            })
                     });
                     let profile = s
                         .profile
