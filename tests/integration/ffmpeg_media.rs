@@ -1189,3 +1189,72 @@ async fn probe_populates_extended_media_track_metadata_and_hdr_fields() {
     assert_eq!(audio.language.as_deref(), Some("por"));
     assert_eq!(audio.hdr, None);
 }
+
+#[tokio::test]
+async fn pcm_stream_with_events_emits_progress_and_protects_terminal_events_under_saturation() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("events.wav");
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let cancel = CancellationToken::new();
+
+    // 1. Generous queue: Started -> Progress -> Stopped.
+    let (events, mut rx) = streamforge_rs::Events::channel(64).unwrap();
+    let mut sink = Vec::new();
+    let stats = api
+        .pcm_stream_with_events(
+            &input,
+            PcmStreamConfig::default(),
+            &mut sink,
+            &events,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(stats.bytes > 0);
+    let mut emitted = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        emitted.push(ev);
+    }
+    assert!(matches!(
+        emitted.first(),
+        Some(streamforge_rs::Event::Started)
+    ));
+    assert!(emitted.iter().any(|e| matches!(
+        e,
+        streamforge_rs::Event::Progress(p) if p.bytes_processed > 0 && p.position.is_some()
+    )));
+    assert!(matches!(
+        emitted.last(),
+        Some(streamforge_rs::Event::Stopped)
+    ));
+
+    // 2. Saturated capacity=1 queue: non-terminal Progress events shed while terminal Stopped is delivered once drained.
+    let (sat_events, mut sat_rx) = streamforge_rs::Events::channel(1).unwrap();
+    let drain_task = tokio::spawn(async move {
+        let mut seen_stopped = false;
+        while let Some(ev) = sat_rx.recv().await {
+            if matches!(ev, streamforge_rs::Event::Stopped) {
+                seen_stopped = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        seen_stopped
+    });
+    let mut sink2 = Vec::new();
+    api.pcm_stream_with_events(
+        &input,
+        PcmStreamConfig::default(),
+        &mut sink2,
+        &sat_events,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    drop(sat_events);
+    assert!(
+        drain_task.await.unwrap(),
+        "terminal Stopped must be delivered"
+    );
+}

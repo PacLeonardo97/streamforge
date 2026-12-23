@@ -1,7 +1,19 @@
 //! Repeatable benchmark comparing FFmpeg CLI vs native (`ac-ffmpeg`) and
 //! HTTP unpooled vs pooled + Range seekable reads on local deterministic fixtures.
+//!
+//! Run a single isolated mode via `--mode <mode>` to measure per-backend RSS/latency
+//! in separate OS processes:
+//! - `cli-probe`
+//! - `native-probe`
+//! - `cli-pcm`
+//! - `native-pcm`
+//! - `http-unpooled` (full-body reads without client pooling)
+//! - `http-pooled` (full-body reads with warm pinned client + TCP keep-alive)
+//! - `http-range-seek` (50 random-offset HTTP Range seeks on 256 KiB payload)
+//! - `all` (default)
 use std::{
     io::SeekFrom,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -19,11 +31,23 @@ use streamforge_rs::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args
+        .windows(2)
+        .find(|w| w[0] == "--mode")
+        .map(|w| w[1].as_str())
+        .unwrap_or("all")
+        .to_string();
+    let fixture_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--fixture")
+        .map(|w| w[1].clone());
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(run());
+    rt.block_on(run(&mode, fixture_arg.as_deref()));
 }
 
 async fn read_headers(socket: &mut tokio::net::TcpStream) -> Option<String> {
@@ -52,16 +76,8 @@ fn parse_range_start(req: &str) -> Option<usize> {
     None
 }
 
-async fn run() {
-    println!(
-        "env: arch={} os={} profile=release",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    );
-
-    // 1. FFmpeg CLI vs Native benchmark
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = dir.path().join("bench.mkv");
+async fn ensure_fixture(dir: &Path) -> std::path::PathBuf {
+    let fixture = dir.join("bench.mkv");
     let status = tokio::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -89,58 +105,127 @@ async fn run() {
         .await
         .unwrap();
     assert!(status.success());
+    fixture
+}
 
-    let cli = Ffmpeg::new(CliConfig::default()).unwrap();
-    let native = NativeFfmpeg::new(NativeConfig::default()).unwrap();
+async fn run(mode: &str, fixture_arg: Option<&str>) {
+    println!(
+        "env: mode={mode} arch={} os={} profile=release",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+
     let cancel = CancellationToken::new();
+    let needs_media = matches!(
+        mode,
+        "all" | "cli-probe" | "native-probe" | "cli-pcm" | "native-pcm"
+    );
+    let _temp_dir = needs_media
+        .then(|| tempfile::tempdir().unwrap())
+        .filter(|_| fixture_arg.is_none());
+    let fixture = if needs_media {
+        if let Some(path) = fixture_arg {
+            Some(std::path::PathBuf::from(path))
+        } else {
+            Some(ensure_fixture(_temp_dir.as_ref().unwrap().path()).await)
+        }
+    } else {
+        None
+    };
 
     let probe_iters = 20u32;
-    let t0 = Instant::now();
-    for _ in 0..probe_iters {
-        let _ = cli.probe(&fixture, &cancel).await.unwrap();
-    }
-    let cli_probe = t0.elapsed();
-
-    let t0 = Instant::now();
-    for _ in 0..probe_iters {
-        let _ = native.probe(&fixture, &cancel).await.unwrap();
-    }
-    let native_probe = t0.elapsed();
-
     let pcm_iters = 10u32;
-    let t0 = Instant::now();
-    for _ in 0..pcm_iters {
-        let _ = cli
-            .pcm(&fixture, Duration::from_millis(500), 1, 16_000, &cancel)
-            .await
-            .unwrap();
+
+    if matches!(mode, "all" | "cli-probe") {
+        let cli = Ffmpeg::new(CliConfig::default()).unwrap();
+        let path = fixture.as_ref().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..probe_iters {
+            let _ = cli.probe(path, &cancel).await.unwrap();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "cli_probe: iters={probe_iters} total_ms={:.3} ms_per_op={:.3} ops_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(probe_iters),
+            f64::from(probe_iters) / elapsed.as_secs_f64()
+        );
     }
-    let cli_pcm = t0.elapsed();
 
-    let t0 = Instant::now();
-    for _ in 0..pcm_iters {
-        let _ = native
-            .pcm(&fixture, Duration::from_millis(500), 1, 16_000, &cancel)
-            .await
-            .unwrap();
+    if matches!(mode, "all" | "native-probe") {
+        let native = NativeFfmpeg::new(NativeConfig::default()).unwrap();
+        let path = fixture.as_ref().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..probe_iters {
+            let _ = native.probe(path, &cancel).await.unwrap();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "native_probe: iters={probe_iters} total_ms={:.3} ms_per_op={:.3} ops_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(probe_iters),
+            f64::from(probe_iters) / elapsed.as_secs_f64()
+        );
     }
-    let native_pcm = t0.elapsed();
 
-    println!(
-        "ffmpeg_probe_cli_ms_per_op={:.3} ffmpeg_probe_native_ms_per_op={:.3} speedup={:.2}x",
-        cli_probe.as_secs_f64() * 1000.0 / f64::from(probe_iters),
-        native_probe.as_secs_f64() * 1000.0 / f64::from(probe_iters),
-        cli_probe.as_secs_f64() / native_probe.as_secs_f64()
-    );
-    println!(
-        "ffmpeg_pcm_cli_ms_per_op={:.3} ffmpeg_pcm_native_ms_per_op={:.3} speedup={:.2}x",
-        cli_pcm.as_secs_f64() * 1000.0 / f64::from(pcm_iters),
-        native_pcm.as_secs_f64() * 1000.0 / f64::from(pcm_iters),
-        cli_pcm.as_secs_f64() / native_pcm.as_secs_f64()
-    );
+    if matches!(mode, "all" | "cli-pcm") {
+        let cli = Ffmpeg::new(CliConfig::default()).unwrap();
+        let path = fixture.as_ref().unwrap();
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..pcm_iters {
+            total_bytes += cli
+                .pcm(path, Duration::from_millis(500), 1, 16_000, &cancel)
+                .await
+                .unwrap()
+                .len();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "cli_pcm: iters={pcm_iters} bytes={total_bytes} total_ms={:.3} ms_per_op={:.3} mib_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(pcm_iters),
+            (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        );
+    }
 
-    // 2. HTTP unpooled vs pooled + Range seekable benchmark
-    let payload = Arc::new(vec![0x5Au8; 256 * 1024]);
+    if matches!(mode, "all" | "native-pcm") {
+        let native = NativeFfmpeg::new(NativeConfig::default()).unwrap();
+        let path = fixture.as_ref().unwrap();
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..pcm_iters {
+            total_bytes += native
+                .pcm(path, Duration::from_millis(500), 1, 16_000, &cancel)
+                .await
+                .unwrap()
+                .len();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "native_pcm: iters={pcm_iters} bytes={total_bytes} total_ms={:.3} ms_per_op={:.3} mib_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(pcm_iters),
+            (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        );
+    }
+
+    let needs_http = matches!(
+        mode,
+        "all" | "http-unpooled" | "http-pooled" | "http-range-seek"
+    );
+    if !needs_http {
+        return;
+    }
+
+    // HTTP local keep-alive Range server (64 KiB payload for full-body pooled vs unpooled comparison,
+    // 256 KiB payload for Range seeks).
+    let payload_size = if mode == "http-range-seek" {
+        256 * 1024
+    } else {
+        64 * 1024
+    };
+    let payload = Arc::new(vec![0x5Au8; payload_size]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -184,61 +269,74 @@ async fn run() {
         dns_addresses: 4,
     };
 
-    // Unpooled (invalidate before each open)
-    let provider = HttpProvider::new(cfg.clone()).unwrap();
-    let t0 = Instant::now();
-    for _ in 0..http_iters {
-        provider.invalidate_pool();
+    if matches!(mode, "all" | "http-unpooled") {
+        let provider = HttpProvider::new(cfg.clone()).unwrap();
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..http_iters {
+            provider.invalidate_pool();
+            let opened = provider.open(&src, &cancel).await.unwrap();
+            let Reader::Seekable(mut r) = opened.reader else {
+                panic!("expected seekable");
+            };
+            let mut body = Vec::with_capacity(payload_size);
+            r.read_to_end(&mut body).await.unwrap();
+            total_bytes += body.len();
+        }
+        let elapsed = t0.elapsed();
+        let conns = accepted.swap(0, Ordering::Relaxed);
+        println!(
+            "http_unpooled: iters={http_iters} bytes={total_bytes} conns={conns} ms_per_op={:.3} mib_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0 / f64::from(http_iters),
+            (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        );
+    }
+
+    if matches!(mode, "all" | "http-pooled") {
+        let provider = HttpProvider::new(cfg.clone()).unwrap();
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..http_iters {
+            let opened = provider.open(&src, &cancel).await.unwrap();
+            let Reader::Seekable(mut r) = opened.reader else {
+                panic!("expected seekable");
+            };
+            let mut body = Vec::with_capacity(payload_size);
+            r.read_to_end(&mut body).await.unwrap();
+            total_bytes += body.len();
+        }
+        let elapsed = t0.elapsed();
+        let conns = accepted.swap(0, Ordering::Relaxed);
+        let stats = provider.pool_stats();
+        println!(
+            "http_pooled: iters={http_iters} bytes={total_bytes} conns={conns} hits={} ms_per_op={:.3} mib_per_sec={:.2}",
+            stats.hits,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(http_iters),
+            (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+        );
+    }
+
+    if matches!(mode, "all" | "http-range-seek") {
+        let provider = HttpProvider::new(cfg).unwrap();
         let opened = provider.open(&src, &cancel).await.unwrap();
         let Reader::Seekable(mut r) = opened.reader else {
             panic!("expected seekable");
         };
-        let mut buf = [0u8; 4096];
-        r.read_exact(&mut buf).await.unwrap();
+        let t0 = Instant::now();
+        for i in 0..http_iters {
+            let offset = u64::from((i * 4096) % (200 * 1024));
+            r.seek(SeekFrom::Start(offset)).await.unwrap();
+            let mut buf = [0u8; 1024];
+            r.read_exact(&mut buf).await.unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let conns = accepted.swap(0, Ordering::Relaxed);
+        println!(
+            "http_range_seek: iters={http_iters} conns={conns} ms_per_op={:.3} ops_per_sec={:.2}",
+            elapsed.as_secs_f64() * 1000.0 / f64::from(http_iters),
+            f64::from(http_iters) / elapsed.as_secs_f64()
+        );
     }
-    let unpooled = t0.elapsed();
-    let unpooled_conns = accepted.swap(0, Ordering::Relaxed);
-
-    // Pooled (warm client + keep-alive)
-    let provider = HttpProvider::new(cfg).unwrap();
-    let t0 = Instant::now();
-    for _ in 0..http_iters {
-        let opened = provider.open(&src, &cancel).await.unwrap();
-        let Reader::Seekable(mut r) = opened.reader else {
-            panic!("expected seekable");
-        };
-        let mut buf = [0u8; 4096];
-        r.read_exact(&mut buf).await.unwrap();
-    }
-    let pooled = t0.elapsed();
-    let pooled_conns = accepted.swap(0, Ordering::Relaxed);
-    let stats = provider.pool_stats();
-
-    // Range seeks on one opened seekable reader
-    let opened = provider.open(&src, &cancel).await.unwrap();
-    let Reader::Seekable(mut r) = opened.reader else {
-        panic!("expected seekable");
-    };
-    let t0 = Instant::now();
-    for i in 0..http_iters {
-        let offset = u64::from((i * 4096) % (200 * 1024));
-        r.seek(SeekFrom::Start(offset)).await.unwrap();
-        let mut buf = [0u8; 1024];
-        r.read_exact(&mut buf).await.unwrap();
-    }
-    let range_seeks = t0.elapsed();
-
-    println!(
-        "http_open_unpooled_ms={:.3} (conns={unpooled_conns}) http_open_pooled_ms={:.3} (conns={pooled_conns}, hits={}) speedup={:.2}x",
-        unpooled.as_secs_f64() * 1000.0 / f64::from(http_iters),
-        pooled.as_secs_f64() * 1000.0 / f64::from(http_iters),
-        stats.hits,
-        unpooled.as_secs_f64() / pooled.as_secs_f64()
-    );
-    println!(
-        "http_range_seek_ms_per_op={:.3} (iters={http_iters})",
-        range_seeks.as_secs_f64() * 1000.0 / f64::from(http_iters)
-    );
 
     server.abort();
 }

@@ -655,4 +655,44 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn observe_with_events_emits_quality_change_and_sheds_when_saturated() {
+        let mut policy = Policy::new(Config {
+            min_interval: Duration::from_secs(1),
+            ..Config::default()
+        })
+        .unwrap();
+        let (events, mut rx) = crate::core::Events::channel(1).unwrap();
+        let now = Instant::now();
+
+        let action = policy
+            .observe_with_events(&report(1, 50), now, 1_000_000, &[1], &events)
+            .unwrap();
+        assert_eq!(action, Some(Action::Bitrate(800_000)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            crate::core::Event::QualityChanged(crate::core::QualityChangeEvent {
+                previous_bitrate_bps: Some(1_000_000),
+                bitrate_bps: Some(800_000),
+                width: None,
+                height: None,
+                reason: "receiver feedback requested bitrate decrease".into(),
+            })
+        );
+
+        // Saturate the single-slot queue and verify non-terminal quality event is shed, not stalled.
+        assert!(events.try_send(crate::core::Event::Started).unwrap());
+        let action2 = policy
+            .observe_with_events(
+                &report(1, 50),
+                now + Duration::from_secs(2),
+                800_000,
+                &[1],
+                &events,
+            )
+            .unwrap();
+        assert_eq!(action2, Some(Action::Bitrate(640_000)));
+        assert_eq!(events.dropped_non_terminal(), 1);
+    }
 }

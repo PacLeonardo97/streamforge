@@ -1161,4 +1161,75 @@ mod progress_tests {
         assert_eq!(handle.snapshot().requested, Duration::from_secs(2));
         assert_eq!(handle.snapshot().checkpoint(), None);
     }
+
+    #[tokio::test]
+    async fn recover_with_events_emits_recovery_and_terminal_failure_events() {
+        let policy = RecoveryPolicy {
+            max_attempts: 2,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        };
+        let cancel = CancellationToken::new();
+
+        // 1. Timeout followed by success emits Recovery(false) then Recovery(true).
+        let (events, mut rx) = crate::core::Events::channel(8).unwrap();
+        let val = recover_with_events(policy, &events, &cancel, |attempt, _| async move {
+            if attempt == 1 {
+                Err(Error::Timeout)
+            } else {
+                Ok(7u32)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(val, 7);
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(matches!(
+            first,
+            crate::core::Event::Recovery(crate::core::RecoveryEvent {
+                attempt: 1,
+                max_attempts: Some(2),
+                recovered: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            second,
+            crate::core::Event::Recovery(crate::core::RecoveryEvent {
+                attempt: 2,
+                max_attempts: Some(2),
+                recovered: true,
+                ..
+            })
+        ));
+
+        // 2. Exhausted retries emit terminal Failed(Timeout).
+        let (events2, mut rx2) = crate::core::Events::channel(8).unwrap();
+        let err = recover_with_events(policy, &events2, &cancel, |_, _| async {
+            Err::<(), Error>(Error::Timeout)
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Timeout));
+        let mut received = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            received.push(ev);
+        }
+        assert!(received.iter().any(|e| matches!(
+            e,
+            crate::core::Event::Recovery(crate::core::RecoveryEvent {
+                recovered: false,
+                ..
+            })
+        )));
+        assert!(received.iter().any(|e| matches!(
+            e,
+            crate::core::Event::Failed(crate::core::FailureEvent {
+                category: crate::core::FailureCategory::Timeout,
+                terminal: true,
+                ..
+            })
+        )));
+    }
 }
