@@ -193,8 +193,9 @@ async fn generated_media_reaches_local_receiver_and_shuts_down() {
         })
         .unwrap();
         let opened = http.open(&Source::Http(url), &cancel).await.unwrap();
-        let Reader::Sequential(mut reader) = opened.reader else {
-            panic!("HTTP source is sequential")
+        assert!(opened.capabilities.seekable);
+        let Reader::Seekable(mut reader) = opened.reader else {
+            panic!("torrent HTTP bridge supports Range and must yield a seekable reader")
         };
         let local = decoded_dir.path().join("received.webm");
         let mut file = tokio::fs::File::create(&local).await.unwrap();

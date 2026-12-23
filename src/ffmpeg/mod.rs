@@ -2,7 +2,7 @@
 //! Inputs are local files, owned bridges or borrowed sequential readers. Network
 //! sources must be opened through a policy-enforcing provider/bridge before
 //! passing their bytes to a media pipeline.
-use crate::core::{CancellationToken, Error, MediaTrack, Metadata, Result};
+use crate::core::{CancellationToken, Error, FrameRate, HdrMetadata, MediaTrack, Metadata, Result};
 use serde::Deserialize;
 use std::{
     ffi::{OsStr, OsString},
@@ -638,14 +638,67 @@ impl Ffmpeg {
             tracks: probe
                 .streams
                 .into_iter()
-                .map(|s| MediaTrack {
-                    index: s.index,
-                    codec: s.codec_name,
-                    kind: s.codec_type.unwrap_or_else(|| "unknown".into()),
-                    width: s.width,
-                    height: s.height,
-                    sample_rate: s.sample_rate.and_then(|r| r.parse().ok()),
-                    channels: s.channels,
+                .map(|s| {
+                    let frame_rate = s
+                        .avg_frame_rate
+                        .as_deref()
+                        .and_then(FrameRate::parse_rational)
+                        .or_else(|| {
+                            s.r_frame_rate
+                                .as_deref()
+                                .and_then(FrameRate::parse_rational)
+                        });
+                    let bitrate = s
+                        .bit_rate
+                        .as_deref()
+                        .and_then(|b| b.trim().parse::<u64>().ok())
+                        .filter(|&b| b > 0);
+                    let pixel_format = s
+                        .pix_fmt
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                    let language = s.tags.as_ref().and_then(|tags| {
+                        tags.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                            .map(|(_, v)| v.trim().to_string())
+                            .filter(|v| {
+                                !v.is_empty()
+                                    && !v.eq_ignore_ascii_case("und")
+                                    && !v.eq_ignore_ascii_case("unknown")
+                            })
+                    });
+                    let profile = s
+                        .profile
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                    let hdr = HdrMetadata::from_color_fields(
+                        s.color_transfer,
+                        s.color_primaries,
+                        s.color_space,
+                    );
+                    let channel_layout = s
+                        .channel_layout
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("unknown"));
+                    MediaTrack {
+                        index: s.index,
+                        codec: s.codec_name,
+                        kind: s.codec_type.unwrap_or_else(|| "unknown".into()),
+                        width: s.width.filter(|&w| w > 0),
+                        height: s.height.filter(|&h| h > 0),
+                        sample_rate: s
+                            .sample_rate
+                            .and_then(|r| r.trim().parse::<u32>().ok())
+                            .filter(|&r| r > 0),
+                        channels: s.channels.filter(|&c| c > 0),
+                        frame_rate,
+                        bitrate,
+                        pixel_format,
+                        language,
+                        profile,
+                        hdr,
+                        channel_layout,
+                    }
                 })
                 .collect(),
         })
@@ -975,8 +1028,38 @@ impl Ffmpeg {
         options.validate()?;
         let input = local_input(input).await?;
 
-        self.pcm_stream_input((input.into_os_string(), "file,pipe"), options, sink, cancel)
-            .await
+        self.pcm_stream_input(
+            (input.into_os_string(), "file,pipe"),
+            options,
+            sink,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    /// Decode a local file incrementally into a caller-owned sink while emitting
+    /// bounded [`crate::core::Event::Started`], [`crate::core::Event::Progress`],
+    /// [`crate::core::Event::Failed`], and [`crate::core::Event::Stopped`] events.
+    pub async fn pcm_stream_with_events(
+        &self,
+        input: &Path,
+        options: PcmStreamConfig,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        events: &crate::core::Events,
+        cancel: &CancellationToken,
+    ) -> Result<PcmStreamStats> {
+        options.validate()?;
+        let input = local_input(input).await?;
+
+        self.pcm_stream_input(
+            (input.into_os_string(), "file,pipe"),
+            options,
+            sink,
+            Some(events),
+            cancel,
+        )
+        .await
     }
 
     /// Decode a library-owned HTTP bridge incrementally into a sink.
@@ -992,8 +1075,14 @@ impl Ffmpeg {
         sink: &mut (impl tokio::io::AsyncWrite + Unpin),
         cancel: &CancellationToken,
     ) -> Result<PcmStreamStats> {
-        self.pcm_stream_input((bridge.url().into(), "http,tcp"), options, sink, cancel)
-            .await
+        self.pcm_stream_input(
+            (bridge.url().into(), "http,tcp"),
+            options,
+            sink,
+            None,
+            cancel,
+        )
+        .await
     }
 
     async fn pcm_stream_input(
@@ -1001,6 +1090,7 @@ impl Ffmpeg {
         (input, protocols): (OsString, &str),
         options: PcmStreamConfig,
         sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        events: Option<&crate::core::Events>,
         cancel: &CancellationToken,
     ) -> Result<PcmStreamStats> {
         let frame_bytes = options.validate()?;
@@ -1009,6 +1099,10 @@ impl Ffmpeg {
 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+
+        if let Some(events) = events {
+            let _ = events.try_send(crate::core::Event::Started);
         }
 
         let mut args = words(&[
@@ -1061,7 +1155,9 @@ impl Ffmpeg {
                 sink,
                 options.chunk_bytes,
                 frame_bytes,
+                options.sample_rate,
                 self.config.timeout,
+                events,
             ),
             self.config.timeout,
             self.config.stderr_bytes,
@@ -1070,6 +1166,25 @@ impl Ffmpeg {
         )
         .await;
         child.finish(&result, false);
+        if let Some(events) = events {
+            match &result {
+                Ok(_) => {
+                    let _ = events.send(crate::core::Event::Stopped, cancel).await;
+                }
+                Err(err) => {
+                    let _ = events
+                        .send(
+                            crate::core::Event::Failed(crate::core::FailureEvent {
+                                category: crate::core::FailureCategory::from_error(err),
+                                message: err.to_string(),
+                                terminal: true,
+                            }),
+                            cancel,
+                        )
+                        .await;
+                }
+            }
+        }
         result
     }
 
@@ -1096,7 +1211,9 @@ async fn forward_pcm(
     sink: &mut (impl tokio::io::AsyncWrite + Unpin),
     chunk_bytes: usize,
     frame_bytes: usize,
+    sample_rate: u32,
     timeout: Duration,
+    events: Option<&crate::core::Events>,
 ) -> Result<PcmStreamStats> {
     use tokio::io::AsyncWriteExt;
 
@@ -1151,6 +1268,19 @@ async fn forward_pcm(
         delivered = delivered
             .checked_add(aligned as u64)
             .ok_or(Error::Exhausted("PCM stream length"))?;
+
+        if let Some(events) = events {
+            let frames = delivered / frame_bytes as u64;
+            let nanos = u128::from(frames)
+                .saturating_mul(1_000_000_000)
+                .checked_div(u128::from(sample_rate))
+                .and_then(|ns| u64::try_from(ns).ok());
+            let _ = events.try_send(crate::core::Event::Progress(crate::core::ProgressEvent {
+                position: nanos.map(Duration::from_nanos),
+                duration: None,
+                bytes_processed: delivered,
+            }));
+        }
 
         buffer.copy_within(aligned..pending, 0);
         pending -= aligned;
@@ -1295,6 +1425,16 @@ struct ProbeStream {
     height: Option<u32>,
     sample_rate: Option<String>,
     channels: Option<u16>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    bit_rate: Option<String>,
+    pix_fmt: Option<String>,
+    profile: Option<String>,
+    channel_layout: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
+    tags: Option<std::collections::HashMap<String, String>>,
 }
 
 /// One RTP destination. This is explicit consumer-controlled network egress.
@@ -1805,6 +1945,10 @@ pub mod opus_stream;
 
 /// Explicit typed raw PCM conversion, resampling and Opus encoding.
 pub mod pcm_convert;
+
+/// Optional in-process native FFmpeg backend using maintained C bindings (`libav*`).
+#[cfg(feature = "ffmpeg-native")]
+pub mod native;
 
 #[cfg(all(test, unix))]
 mod resource_tests {

@@ -433,7 +433,22 @@ async fn h264_aac_and_stream_copy_use_real_containers() {
     options.volume = None;
     api.convert(&mp4, &remux, &options, &cancel).await.unwrap();
     let copied = api.probe(&remux, &cancel).await.unwrap();
-    assert_eq!(metadata.tracks, copied.tracks);
+    // MP4 reports per-stream bitrate while Matroska stream-copy omits it;
+    // all other track properties must match identically across remux.
+    let strip_container_bitrate = |tracks: &[streamforge_rs::MediaTrack]| {
+        tracks
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.bitrate = None;
+                t
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strip_container_bitrate(&metadata.tracks),
+        strip_container_bitrate(&copied.tracks)
+    );
 }
 
 #[tokio::test]
@@ -1097,4 +1112,149 @@ async fn unavailable_encoder_retries_once_and_invalid_input_never_converts() {
             .is_err()
     );
     assert!(!tokio::fs::try_exists(&rejected).await.unwrap());
+}
+
+#[tokio::test]
+async fn probe_populates_extended_media_track_metadata_and_hdr_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("extended-meta.mkv");
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-x264-params",
+            "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-b:v",
+            "200k",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=por",
+            "-metadata:s:v:0",
+            "language=eng",
+        ])
+        .arg(&input)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "ffmpeg fixture generation failed");
+
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let cancel = CancellationToken::new();
+    let meta = api.probe(&input, &cancel).await.unwrap();
+    let video = meta.tracks.iter().find(|t| t.kind == "video").unwrap();
+    assert_eq!(video.width, Some(160));
+    assert_eq!(video.height, Some(120));
+    assert_eq!(
+        video.frame_rate,
+        Some(streamforge_rs::FrameRate {
+            numerator: 25,
+            denominator: 1
+        })
+    );
+    assert_eq!(video.pixel_format.as_deref(), Some("yuv420p"));
+    assert_eq!(video.profile.as_deref(), Some("High"));
+    assert_eq!(video.language.as_deref(), Some("eng"));
+    let hdr = video.hdr.as_ref().expect("HDR metadata must be mapped");
+    assert!(hdr.is_hdr);
+    assert_eq!(hdr.color_transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(hdr.color_primaries.as_deref(), Some("bt2020"));
+
+    let audio = meta.tracks.iter().find(|t| t.kind == "audio").unwrap();
+    assert_eq!(audio.channels, Some(2));
+    assert_eq!(audio.channel_layout.as_deref(), Some("stereo"));
+    assert_eq!(audio.language.as_deref(), Some("por"));
+    assert_eq!(audio.hdr, None);
+}
+
+#[tokio::test]
+async fn pcm_stream_with_events_emits_progress_and_protects_terminal_events_under_saturation() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("events.wav");
+    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+
+    let api = Ffmpeg::new(Config::default()).unwrap();
+    let cancel = CancellationToken::new();
+
+    // 1. Generous queue: Started -> Progress -> Stopped.
+    let (events, mut rx) = streamforge_rs::Events::channel(64).unwrap();
+    let mut sink = Vec::new();
+    let stats = api
+        .pcm_stream_with_events(
+            &input,
+            PcmStreamConfig::default(),
+            &mut sink,
+            &events,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(stats.bytes > 0);
+    let mut emitted = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        emitted.push(ev);
+    }
+    assert!(matches!(
+        emitted.first(),
+        Some(streamforge_rs::Event::Started)
+    ));
+    assert!(emitted.iter().any(|e| matches!(
+        e,
+        streamforge_rs::Event::Progress(p) if p.bytes_processed > 0 && p.position.is_some()
+    )));
+    assert!(matches!(
+        emitted.last(),
+        Some(streamforge_rs::Event::Stopped)
+    ));
+
+    // 2. Saturated capacity=1 queue: non-terminal Progress events shed while terminal Stopped is delivered once drained.
+    let (sat_events, mut sat_rx) = streamforge_rs::Events::channel(1).unwrap();
+    let drain_task = tokio::spawn(async move {
+        let mut seen_stopped = false;
+        while let Some(ev) = sat_rx.recv().await {
+            if matches!(ev, streamforge_rs::Event::Stopped) {
+                seen_stopped = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        seen_stopped
+    });
+    let mut sink2 = Vec::new();
+    api.pcm_stream_with_events(
+        &input,
+        PcmStreamConfig::default(),
+        &mut sink2,
+        &sat_events,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    drop(sat_events);
+    assert!(
+        drain_task.await.unwrap(),
+        "terminal Stopped must be delivered"
+    );
 }

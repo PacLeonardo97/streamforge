@@ -53,15 +53,71 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libssl-dev pkg-config
+          sudo apt-get install -y ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev libssl-dev pkg-config
 
       - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: brew install ffmpeg pkg-config
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
-        run: choco install ffmpeg --no-progress -y
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install ffmpeg-shared --no-progress -y
+          $toolsRoot = "C:\ProgramData\chocolatey\lib\ffmpeg-shared\tools"
+          $header = Get-ChildItem -Path $toolsRoot -Recurse -File -Filter "avformat.h" |
+            Where-Object { $_.Directory.Name -eq "libavformat" -and $_.Directory.Parent.Name -eq "include" } |
+            Select-Object -First 1
+          if (-not $header) {
+            throw "FFmpeg headers (include/libavformat/avformat.h) not found under $toolsRoot"
+          }
+          $ffmpegRoot = $header.Directory.Parent.Parent.FullName
+          $includeDir = Join-Path $ffmpegRoot "include"
+          $libDir = Join-Path $ffmpegRoot "lib"
+          $binDir = Join-Path $ffmpegRoot "bin"
+          foreach ($dir in @($includeDir, $libDir, $binDir)) {
+            if (-not (Test-Path -Path $dir -PathType Container)) {
+              throw "Required FFmpeg directory missing: $dir"
+            }
+          }
+          foreach ($relHeader in @(
+            "libavformat\avformat.h",
+            "libavcodec\avcodec.h",
+            "libavutil\avutil.h",
+            "libswresample\swresample.h",
+            "libswscale\swscale.h"
+          )) {
+            $full = Join-Path $includeDir $relHeader
+            if (-not (Test-Path -Path $full -PathType Leaf)) {
+              throw "Required FFmpeg header missing: $full"
+            }
+          }
+          foreach ($libName in @("avformat.lib", "avcodec.lib", "avutil.lib", "swresample.lib", "swscale.lib")) {
+            $full = Join-Path $libDir $libName
+            if (-not (Test-Path -Path $full -PathType Leaf)) {
+              throw "Required FFmpeg MSVC import library missing: $full"
+            }
+          }
+          foreach ($exeName in @("ffmpeg.exe", "ffprobe.exe")) {
+            $full = Join-Path $binDir $exeName
+            if (-not (Test-Path -Path $full -PathType Leaf)) {
+              throw "Required FFmpeg executable missing: $full"
+            }
+          }
+          foreach ($dllPrefix in @("avformat", "avcodec", "avutil", "swresample", "swscale")) {
+            $dll = Get-ChildItem -Path $binDir -File -Filter "$dllPrefix-*.dll" | Select-Object -First 1
+            if (-not $dll) {
+              throw "Required FFmpeg DLL ($dllPrefix-*.dll) missing in $binDir"
+            }
+          }
+          Write-Host "Verified FFmpeg root: $ffmpegRoot"
+          Write-Host "FFMPEG_INCLUDE_DIR=$includeDir"
+          Write-Host "FFMPEG_LIB_DIR=$libDir"
+          Write-Host "FFMPEG_BIN_DIR=$binDir"
+          "FFMPEG_INCLUDE_DIR=$includeDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FFMPEG_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned Rust
         shell: bash
