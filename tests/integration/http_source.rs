@@ -352,3 +352,195 @@ async fn http_pool_reuses_pinned_client_and_never_bypasses_allowlist() {
     drop(other_listener);
     server.abort();
 }
+
+#[tokio::test]
+async fn range_without_strong_validator_or_with_weak_etag_falls_back_to_sequential() {
+    for (label, extra_header) in [
+        ("missing-validator", ""),
+        ("weak-etag", "ETag: W/\"weak1\"\r\n"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let extra = extra_header.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request_text(&mut socket).await;
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\n{extra}Content-Range: bytes 0-4/5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = HttpProvider::new(config(address)).unwrap();
+        let src = Source::Http(format!("http://{address}/{label}").parse().unwrap());
+        let cancel = CancellationToken::new();
+        let opened = provider.open(&src, &cancel).await.unwrap();
+        assert!(
+            !opened.capabilities.seekable,
+            "case {label} must not advertise seekable"
+        );
+        assert_eq!(opened.capabilities.length, Some(5));
+        let Reader::Sequential(mut reader) = opened.reader else {
+            panic!("case {label} must fall back to sequential");
+        };
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn range_reader_validates_last_modified_and_rejects_same_size_mutation_or_truncation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = Arc::clone(&count);
+    let if_range_hdr = Arc::new(std::sync::Mutex::new(None::<String>));
+    let if_range_srv = Arc::clone(&if_range_hdr);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let count_srv = Arc::clone(&count_srv);
+            let if_range_srv = Arc::clone(&if_range_srv);
+            tokio::spawn(async move {
+                while let Some(req) = read_request_text(&mut socket).await {
+                    let n = count_srv.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nLast-Modified: Wed, 21 Oct 2025 07:28:00 GMT\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\n\r\n0123456789",
+                            )
+                            .await;
+                    } else {
+                        if let Some(v) = header_value(&req, "if-range") {
+                            *if_range_srv.lock().unwrap() = Some(v.to_string());
+                        }
+                        // Same size (10 bytes), but Last-Modified changed!
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nLast-Modified: Wed, 21 Oct 2025 08:00:00 GMT\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\n\r\nXXXXX",
+                            )
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (events, mut rx) = streamforge_rs::Events::channel(16).unwrap();
+    let provider = HttpProvider::new(config(address)).unwrap();
+    let source = Source::Http(format!("http://{address}/last-mod").parse().unwrap());
+    let cancel = CancellationToken::new();
+    let opened = provider
+        .open_with_events(&source, &events, &cancel)
+        .await
+        .unwrap();
+    assert!(opened.capabilities.seekable);
+    let Reader::Seekable(mut reader) = opened.reader else {
+        panic!("expected seekable reader with Last-Modified");
+    };
+    reader.seek(SeekFrom::Start(5)).await.unwrap();
+    let mut buf = [0u8; 5];
+    let err = reader.read(&mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        if_range_hdr.lock().unwrap().as_deref(),
+        Some("Wed, 21 Oct 2025 07:28:00 GMT")
+    );
+
+    // Verify real Started, Seeked, and Buffering events were emitted.
+    let mut emitted = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        emitted.push(ev);
+    }
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, streamforge_rs::Event::Started))
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, streamforge_rs::Event::Seeked(5)))
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, streamforge_rs::Event::Buffering(_)))
+    );
+
+    drop(reader);
+    server.abort();
+}
+
+#[tokio::test]
+async fn range_reader_rejects_premature_truncation_and_200_on_seek() {
+    // 1. Server returns 200 OK instead of 206 on seek (resource changed / Range ignored).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = Arc::clone(&count);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let count_srv = Arc::clone(&count_srv);
+            tokio::spawn(async move {
+                while read_request_text(&mut socket).await.is_some() {
+                    let n = count_srv.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nETag: \"s1\"\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\n\r\n0123456789",
+                            )
+                            .await;
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+    let provider = HttpProvider::new(config(address)).unwrap();
+    let src = Source::Http(format!("http://{address}/changed").parse().unwrap());
+    let cancel = CancellationToken::new();
+    let opened = provider.open(&src, &cancel).await.unwrap();
+    let Reader::Seekable(mut reader) = opened.reader else {
+        panic!("expected seekable");
+    };
+    reader.seek(SeekFrom::Start(4)).await.unwrap();
+    let err = reader.read(&mut [0u8; 4]).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    drop(reader);
+    server.abort();
+
+    // 2. Server truncates body before advertised Content-Range end.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request_text(&mut socket).await;
+        // Advertises 10 bytes, only sends 3 and closes socket.
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 206 Partial Content\r\nETag: \"t1\"\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc",
+            )
+            .await;
+    });
+    let provider = HttpProvider::new(config(address)).unwrap();
+    let src = Source::Http(format!("http://{address}/trunc").parse().unwrap());
+    let opened = provider.open(&src, &cancel).await.unwrap();
+    let Reader::Seekable(mut reader) = opened.reader else {
+        panic!("expected seekable");
+    };
+    let mut out = Vec::new();
+    assert!(reader.read_to_end(&mut out).await.is_err());
+    server.await.unwrap();
+}

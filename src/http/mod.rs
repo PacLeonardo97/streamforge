@@ -238,6 +238,186 @@ impl HttpProvider {
             pool.invalidate_all();
         }
     }
+
+    /// Open an HTTP(S) source while emitting bounded lifecycle events
+    /// (`Started`, `Buffering`, `Seeked`, `Failed`, `Stopped`) to `events`.
+    pub async fn open_with_events(
+        &self,
+        source: &Source,
+        events: &crate::core::Events,
+        cancel: &CancellationToken,
+    ) -> Result<OpenedSource> {
+        self.open_inner(source, Some(events.clone()), cancel).await
+    }
+
+    async fn open_inner(
+        &self,
+        source: &Source,
+        events: Option<crate::core::Events>,
+        cancel: &CancellationToken,
+    ) -> Result<OpenedSource> {
+        let Source::Http(url) = source else {
+            return Err(Error::Unsupported("HTTP(S) sources only"));
+        };
+        let permit = self.shared.budget.reserve(1)?;
+        let client = self.shared.resolve_and_client(url, cancel).await?;
+        let response = crate::core::bounded(cancel, self.shared.config.timeout, async {
+            let first = client
+                .get(url.clone())
+                .header(reqwest::header::RANGE, "bytes=0-")
+                .send()
+                .await
+                .map_err(|_| Error::Provider("HTTP request failed".into()))?;
+            if first.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // Safely fall back to a plain GET for empty (0-byte) or non-rangeable resources.
+                let fallback = client
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .map_err(|_| Error::Provider("HTTP request failed".into()))?;
+                return Ok(fallback);
+            }
+            Ok(first)
+        })
+        .await?;
+
+        match response.status() {
+            reqwest::StatusCode::OK => {
+                let length = response.content_length();
+                if length.is_some_and(|n| n > self.shared.config.response_bytes) {
+                    return Err(Error::Exhausted("HTTP response bytes"));
+                }
+                if let Some(ev) = &events {
+                    let _ = ev.try_send(crate::core::Event::Started);
+                }
+                let reader = CancelledReader {
+                    reader: response_to_bounded_reader(response, self.shared.config.response_bytes),
+                    cancelled: Box::pin(cancel.clone().cancelled_owned()),
+                    _permit: permit,
+                };
+                Ok(OpenedSource {
+                    reader: Reader::Sequential(Box::new(reader)),
+                    capabilities: Capabilities {
+                        seekable: false,
+                        length,
+                    },
+                })
+            }
+            reqwest::StatusCode::PARTIAL_CONTENT => {
+                let range_hdr = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        Error::Invalid("HTTP 206 missing Content-Range header".into())
+                    })?;
+                let cr = parse_content_range(range_hdr)
+                    .ok_or_else(|| Error::Invalid("invalid HTTP Content-Range header".into()))?;
+                if cr.start != 0 {
+                    return Err(Error::Invalid(
+                        "initial HTTP 206 response must start at byte 0".into(),
+                    ));
+                }
+                if cr.total > self.shared.config.response_bytes {
+                    return Err(Error::Exhausted("HTTP response bytes"));
+                }
+                let expected_span = cr
+                    .span_len()
+                    .ok_or_else(|| Error::Invalid("HTTP Content-Range overflow".into()))?;
+                if let Some(cl) = response.content_length()
+                    && cl != expected_span
+                {
+                    return Err(Error::Invalid(
+                        "HTTP 206 Content-Length does not match Content-Range".into(),
+                    ));
+                }
+                let identity = ResourceIdentity::from_headers(response.headers());
+                if !identity.is_strong_validator() {
+                    // Without a strong ETag or Last-Modified, we cannot prove the resource
+                    // will not mutate across subsequent Range seeks. Fall back safely to sequential.
+                    let (seq_response, seq_len) = if cr.end + 1 == cr.total {
+                        (response, Some(cr.total))
+                    } else {
+                        drop(response);
+                        let full =
+                            crate::core::bounded(cancel, self.shared.config.timeout, async {
+                                client.get(url.clone()).send().await.map_err(|_| {
+                                    Error::Provider("HTTP fallback request failed".into())
+                                })
+                            })
+                            .await?;
+                        if full.status() != reqwest::StatusCode::OK {
+                            return Err(Error::Provider(format!(
+                                "HTTP fallback status {}",
+                                full.status().as_u16()
+                            )));
+                        }
+                        let len = full.content_length();
+                        if len.is_some_and(|n| n > self.shared.config.response_bytes) {
+                            return Err(Error::Exhausted("HTTP response bytes"));
+                        }
+                        (full, len)
+                    };
+                    if let Some(ev) = &events {
+                        let _ = ev.try_send(crate::core::Event::Started);
+                    }
+                    let reader = CancelledReader {
+                        reader: response_to_bounded_reader(
+                            seq_response,
+                            self.shared.config.response_bytes,
+                        ),
+                        cancelled: Box::pin(cancel.clone().cancelled_owned()),
+                        _permit: permit,
+                    };
+                    return Ok(OpenedSource {
+                        reader: Reader::Sequential(Box::new(reader)),
+                        capabilities: Capabilities {
+                            seekable: false,
+                            length: seq_len,
+                        },
+                    });
+                }
+
+                if let Some(ev) = &events {
+                    let _ = ev.try_send(crate::core::Event::Started);
+                }
+                let initial_reader = response_to_bounded_reader(response, expected_span);
+                let range_reader = HttpRangeReader {
+                    shared: Arc::clone(&self.shared),
+                    url: url.clone(),
+                    cancel: cancel.clone(),
+                    cancelled: Box::pin(cancel.clone().cancelled_owned()),
+                    identity,
+                    events,
+                    total_len: cr.total,
+                    pos: 0,
+                    remaining_budget: self.shared.config.response_bytes,
+                    state: RangeState::Streaming {
+                        reader: initial_reader,
+                        stream_end: cr.end,
+                    },
+                    _permit: permit,
+                };
+                Ok(OpenedSource {
+                    reader: Reader::Seekable(Box::new(range_reader)),
+                    capabilities: Capabilities {
+                        seekable: true,
+                        length: Some(cr.total),
+                    },
+                })
+            }
+            status => Err(Error::Provider(format!(
+                "HTTP source status {}",
+                status.as_u16()
+            ))),
+        }
+    }
+}
+
+impl SourceProvider for HttpProvider {
+    fn open<'a>(&'a self, source: &'a Source, cancel: &'a CancellationToken) -> OpenFuture<'a> {
+        Box::pin(async move { self.open_inner(source, None, cancel).await })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,21 +453,25 @@ fn parse_content_range(header: &str) -> Option<ContentRange> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResourceIdentity {
-    etag: Option<String>,
-    if_range: Option<String>,
+    strong_etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+fn is_strong_etag(raw: &str) -> bool {
+    raw.len() >= 2
+        && raw.starts_with('"')
+        && raw.ends_with('"')
+        && !raw.starts_with("W/")
+        && !raw.starts_with("w/")
 }
 
 impl ResourceIdentity {
     fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
-        let etag = headers
+        let strong_etag = headers
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let strong_etag = etag
-            .as_deref()
-            .filter(|e| !e.starts_with("W/") && !e.starts_with("w/"))
+            .filter(|e| is_strong_etag(e))
             .map(str::to_owned);
         let last_modified = headers
             .get(reqwest::header::LAST_MODIFIED)
@@ -295,14 +479,35 @@ impl ResourceIdentity {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let if_range = strong_etag.or(last_modified);
-        Self { etag, if_range }
+        Self {
+            strong_etag,
+            last_modified,
+        }
+    }
+
+    fn is_strong_validator(&self) -> bool {
+        self.strong_etag.is_some() || self.last_modified.is_some()
+    }
+
+    fn if_range_value(&self) -> Option<&str> {
+        self.strong_etag
+            .as_deref()
+            .or(self.last_modified.as_deref())
     }
 
     fn matches(&self, headers: &reqwest::header::HeaderMap) -> bool {
-        if let Some(expected) = &self.etag {
+        if let Some(expected) = &self.strong_etag {
             let actual = headers
                 .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim);
+            if actual != Some(expected.as_str()) {
+                return false;
+            }
+        }
+        if let Some(expected) = &self.last_modified {
+            let actual = headers
+                .get(reqwest::header::LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim);
             if actual != Some(expected.as_str()) {
@@ -329,119 +534,6 @@ fn response_to_bounded_reader(
     Box::new(StreamReader::new(Box::pin(stream)))
 }
 
-impl SourceProvider for HttpProvider {
-    fn open<'a>(&'a self, source: &'a Source, cancel: &'a CancellationToken) -> OpenFuture<'a> {
-        Box::pin(async move {
-            let Source::Http(url) = source else {
-                return Err(Error::Unsupported("HTTP(S) sources only"));
-            };
-            let permit = self.shared.budget.reserve(1)?;
-            let client = self.shared.resolve_and_client(url, cancel).await?;
-            let response = crate::core::bounded(cancel, self.shared.config.timeout, async {
-                let first = client
-                    .get(url.clone())
-                    .header(reqwest::header::RANGE, "bytes=0-")
-                    .send()
-                    .await
-                    .map_err(|_| Error::Provider("HTTP request failed".into()))?;
-                if first.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                    // Safely fall back to a plain GET for empty (0-byte) or non-rangeable resources.
-                    let fallback = client
-                        .get(url.clone())
-                        .send()
-                        .await
-                        .map_err(|_| Error::Provider("HTTP request failed".into()))?;
-                    return Ok(fallback);
-                }
-                Ok(first)
-            })
-            .await?;
-
-            match response.status() {
-                reqwest::StatusCode::OK => {
-                    let length = response.content_length();
-                    if length.is_some_and(|n| n > self.shared.config.response_bytes) {
-                        return Err(Error::Exhausted("HTTP response bytes"));
-                    }
-                    let reader = CancelledReader {
-                        reader: response_to_bounded_reader(
-                            response,
-                            self.shared.config.response_bytes,
-                        ),
-                        cancelled: Box::pin(cancel.clone().cancelled_owned()),
-                        _permit: permit,
-                    };
-                    Ok(OpenedSource {
-                        reader: Reader::Sequential(Box::new(reader)),
-                        capabilities: Capabilities {
-                            seekable: false,
-                            length,
-                        },
-                    })
-                }
-                reqwest::StatusCode::PARTIAL_CONTENT => {
-                    let range_hdr = response
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| {
-                            Error::Invalid("HTTP 206 missing Content-Range header".into())
-                        })?;
-                    let cr = parse_content_range(range_hdr).ok_or_else(|| {
-                        Error::Invalid("invalid HTTP Content-Range header".into())
-                    })?;
-                    if cr.start != 0 {
-                        return Err(Error::Invalid(
-                            "initial HTTP 206 response must start at byte 0".into(),
-                        ));
-                    }
-                    if cr.total > self.shared.config.response_bytes {
-                        return Err(Error::Exhausted("HTTP response bytes"));
-                    }
-                    let expected_span = cr
-                        .span_len()
-                        .ok_or_else(|| Error::Invalid("HTTP Content-Range overflow".into()))?;
-                    if let Some(cl) = response.content_length()
-                        && cl != expected_span
-                    {
-                        return Err(Error::Invalid(
-                            "HTTP 206 Content-Length does not match Content-Range".into(),
-                        ));
-                    }
-                    let identity = ResourceIdentity::from_headers(response.headers());
-                    let initial_reader = response_to_bounded_reader(response, expected_span);
-                    let range_reader = HttpRangeReader {
-                        shared: Arc::clone(&self.shared),
-                        url: url.clone(),
-                        cancel: cancel.clone(),
-                        cancelled: Box::pin(cancel.clone().cancelled_owned()),
-                        identity,
-                        total_len: cr.total,
-                        pos: 0,
-                        remaining_budget: self.shared.config.response_bytes,
-                        state: RangeState::Streaming {
-                            reader: initial_reader,
-                            stream_end: cr.end,
-                        },
-                        _permit: permit,
-                    };
-                    Ok(OpenedSource {
-                        reader: Reader::Seekable(Box::new(range_reader)),
-                        capabilities: Capabilities {
-                            seekable: true,
-                            length: Some(cr.total),
-                        },
-                    })
-                }
-                status => Err(Error::Provider(format!(
-                    "HTTP source status {}",
-                    status.as_u16()
-                ))),
-            }
-        })
-    }
-}
-
 type RangeFetchFuture =
     Pin<Box<dyn Future<Output = std::io::Result<(Box<dyn AsyncRead + Unpin + Send>, u64)>> + Send>>;
 
@@ -460,6 +552,7 @@ struct HttpRangeReader {
     cancel: CancellationToken,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     identity: ResourceIdentity,
+    events: Option<crate::core::Events>,
     total_len: u64,
     pos: u64,
     remaining_budget: u64,
@@ -469,6 +562,13 @@ struct HttpRangeReader {
 
 impl HttpRangeReader {
     fn start_fetch(&mut self) {
+        if let Some(ev) = &self.events {
+            let _ = ev.try_send(crate::core::Event::Buffering(crate::core::BufferingEvent {
+                buffered_bytes: 0,
+                target_bytes: Some(self.total_len.saturating_sub(self.pos)),
+                ready: false,
+            }));
+        }
         let shared = Arc::clone(&self.shared);
         let url = self.url.clone();
         let cancel = self.cancel.clone();
@@ -485,7 +585,7 @@ impl HttpRangeReader {
                 let mut req = client
                     .get(url.clone())
                     .header(reqwest::header::RANGE, format!("bytes={start_pos}-"));
-                if let Some(if_range) = &identity.if_range {
+                if let Some(if_range) = identity.if_range_value() {
                     req = req.header(reqwest::header::IF_RANGE, if_range);
                 }
                 req.send()
@@ -594,6 +694,16 @@ impl AsyncRead for HttpRangeReader {
                 RangeState::Fetching(fut) => match fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok((reader, stream_end))) => {
+                        if let Some(ev) = &self.events {
+                            let span = stream_end.saturating_sub(self.pos).saturating_add(1);
+                            let _ = ev.try_send(crate::core::Event::Buffering(
+                                crate::core::BufferingEvent {
+                                    buffered_bytes: span,
+                                    target_bytes: Some(span),
+                                    ready: true,
+                                },
+                            ));
+                        }
                         self.state = RangeState::Streaming { reader, stream_end };
                     }
                     Poll::Ready(Err(err)) => {
@@ -681,6 +791,9 @@ impl AsyncSeek for HttpRangeReader {
         if target != self.pos {
             self.pos = target;
             self.state = RangeState::Idle;
+            if let Some(ev) = &self.events {
+                let _ = ev.try_send(crate::core::Event::Seeked(target));
+            }
         }
         Ok(())
     }
