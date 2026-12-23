@@ -2,8 +2,13 @@
 //! (`libavformat`, `libavcodec`, `libavutil`, `libswresample`, `libswscale`).
 //!
 //! All blocking C library work is isolated on Tokio's blocking thread pool via
-//! [`tokio::task::spawn_blocking`], bounded by an explicit concurrency semaphore,
-//! packet/byte ceilings, cooperative cancellation checks, and operation timeouts.
+//! [`tokio::task::spawn_blocking`], bounded by an explicit concurrency semaphore
+//! whose [`tokio::sync::OwnedSemaphorePermit`] is moved into the worker until
+//! actual worker exit. If an async caller times out, cancels, or drops its
+//! future, cooperative cancellation is signalled immediately while the permit
+//! and any owned staging directory remain held by the worker until it exits.
+//! Non-interruptible C calls inside `libav*` finish at the next cooperative
+//! boundary and cannot be forcibly killed without risking memory corruption.
 //! Every FFmpeg context (`Demuxer`, `Muxer`, decoders, encoders, resamplers,
 //! scalers, packets, frames) is RAII-owned and released automatically on drop.
 //!
@@ -24,7 +29,7 @@
 //!     remain owned by [`crate::ffmpeg::Ffmpeg`].
 use crate::core::{CancellationToken, Error, MediaTrack, Metadata, Result};
 use crate::ffmpeg::{
-    AudioCodec, Container, StagedOutput, absolute_output, ensure_destination_missing, local_input,
+    AudioCodec, Container, absolute_output, ensure_destination_missing, local_input,
 };
 use ac_ffmpeg::{
     codec::{
@@ -48,7 +53,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Resource limits for the in-process native FFmpeg backend.
 #[derive(Debug, Clone)]
@@ -79,8 +84,10 @@ impl Default for NativeConfig {
 pub struct NativeResourceSnapshot {
     /// Configured maximum concurrent jobs.
     pub configured_job_limit: usize,
-    /// Currently admitted jobs holding a semaphore permit.
+    /// Currently admitted jobs holding a semaphore permit (including workers finishing after timeout/drop).
     pub admitted_jobs: usize,
+    /// Blocking worker closures currently executing on Tokio's blocking pool.
+    pub active_workers: u64,
     /// Total native jobs started.
     pub started: u64,
     /// Total native jobs completed successfully.
@@ -89,17 +96,65 @@ pub struct NativeResourceSnapshot {
     pub cancelled: u64,
     /// Total native jobs terminated by timeout.
     pub timed_out: u64,
+    /// Total native jobs whose caller future was dropped before completion.
+    pub abandoned: u64,
     /// Total native jobs that returned an error.
     pub failed: u64,
 }
 
 #[derive(Default)]
 struct NativeResources {
+    active_workers: AtomicU64,
     started: AtomicU64,
     completed: AtomicU64,
     cancelled: AtomicU64,
     timed_out: AtomicU64,
+    abandoned: AtomicU64,
     failed: AtomicU64,
+}
+
+struct WorkerGuard {
+    resources: Arc<NativeResources>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl WorkerGuard {
+    fn new(resources: Arc<NativeResources>, permit: OwnedSemaphorePermit) -> Self {
+        resources.active_workers.fetch_add(1, Ordering::AcqRel);
+        Self {
+            resources,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.resources.active_workers.fetch_sub(1, Ordering::AcqRel);
+        // `_permit` drops immediately after this, guaranteeing active_workers
+        // reaches 0 before a waiting caller can acquire the permit.
+    }
+}
+
+struct CallerDropGuard {
+    cancel: CancellationToken,
+    resources: Arc<NativeResources>,
+    armed: bool,
+}
+
+impl CallerDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CallerDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+            self.resources.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Parameters for in-process audio transcoding via [`NativeFfmpeg::transcode_audio`].
@@ -178,18 +233,22 @@ impl NativeFfmpeg {
                 .config
                 .max_jobs
                 .saturating_sub(self.permits.available_permits()),
+            active_workers: self.resources.active_workers.load(Ordering::Acquire),
             started: self.resources.started.load(Ordering::Relaxed),
             completed: self.resources.completed.load(Ordering::Relaxed),
             cancelled: self.resources.cancelled.load(Ordering::Relaxed),
             timed_out: self.resources.timed_out.load(Ordering::Relaxed),
+            abandoned: self.resources.abandoned.load(Ordering::Relaxed),
             failed: self.resources.failed.load(Ordering::Relaxed),
         }
     }
 
-    async fn admit<'a>(&'a self, cancel: &CancellationToken) -> Result<SemaphorePermit<'a>> {
+    async fn admit(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit> {
         tokio::select! { biased;
             () = cancel.cancelled() => Err(Error::Cancelled),
-            permit = self.permits.acquire() => permit.map_err(|_| Error::Exhausted("native FFmpeg jobs")),
+            permit = Arc::clone(&self.permits).acquire_owned() => {
+                permit.map_err(|_| Error::Exhausted("native FFmpeg jobs"))
+            }
         }
     }
 
@@ -198,7 +257,7 @@ impl NativeFfmpeg {
         T: Send + 'static,
         F: FnOnce(CancellationToken) -> Result<T> + Send + 'static,
     {
-        let _permit = match self.admit(cancel).await {
+        let permit = match self.admit(cancel).await {
             Ok(permit) => permit,
             Err(Error::Cancelled) => {
                 self.resources.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -207,17 +266,30 @@ impl NativeFfmpeg {
             Err(err) => return Err(err),
         };
         if cancel.is_cancelled() {
+            drop(permit);
             self.resources.cancelled.fetch_add(1, Ordering::Relaxed);
             return Err(Error::Cancelled);
         }
         self.resources.started.fetch_add(1, Ordering::Relaxed);
         let child_cancel = cancel.child_token();
         let worker_cancel = child_cancel.clone();
-        let handle = tokio::task::spawn_blocking(move || work(worker_cancel));
+        let worker_resources = Arc::clone(&self.resources);
+        let mut drop_guard = CallerDropGuard {
+            cancel: child_cancel.clone(),
+            resources: Arc::clone(&self.resources),
+            armed: true,
+        };
+        // Move the OwnedSemaphorePermit into the blocking worker so the concurrency
+        // slot is never released early on timeout, cancellation, or dropped caller future.
+        let handle = tokio::task::spawn_blocking(move || {
+            let _guard = WorkerGuard::new(worker_resources, permit);
+            work(worker_cancel)
+        });
         let result = crate::core::bounded(cancel, self.config.timeout, async move {
             handle.await.map_err(|_| Error::Task)?
         })
         .await;
+        drop_guard.disarm();
         if result.is_err() {
             child_cancel.cancel();
         }
@@ -335,6 +407,10 @@ impl NativeFfmpeg {
 
     /// Remux a local media file into a new container in-process via `libavformat`,
     /// publishing atomically without overwriting an existing destination.
+    ///
+    /// Staging creation, atomic hard-link publication, and staging cleanup all execute
+    /// under worker ownership while holding the concurrency permit, preventing late
+    /// publication or premature staging removal on timeout, cancellation, or drop.
     pub async fn remux(
         &self,
         input: &Path,
@@ -350,47 +426,28 @@ impl NativeFfmpeg {
             .ok_or_else(|| Error::Invalid("output needs a parent directory".into()))?;
         let name = output
             .file_name()
-            .ok_or_else(|| Error::Invalid("output needs a file name".into()))?;
+            .ok_or_else(|| Error::Invalid("output needs a file name".into()))?
+            .to_os_string();
         let parent = tokio::fs::canonicalize(parent).await?;
         let destination = parent.join(name);
-        let staging = StagedOutput::new(parent).await?;
-        let staged_file = staging.path().join("output");
         let max_packets = self.config.max_packets;
         let format_name = container.name().to_string();
 
-        let staged_for_worker = staged_file.clone();
-        let result = self
-            .run_blocking(cancel, move |token| {
-                remux_sync(
-                    &input,
-                    &staged_for_worker,
-                    &format_name,
-                    max_packets,
-                    &token,
-                )
+        self.run_blocking(cancel, move |token| {
+            run_staged_worker(&parent, &destination, &token, |staged_file, token| {
+                remux_sync(&input, staged_file, &format_name, max_packets, token)
             })
-            .await;
-
-        let commit = match result {
-            Ok(stats) => {
-                if cancel.is_cancelled() {
-                    Err(Error::Cancelled)
-                } else {
-                    tokio::fs::hard_link(&staged_file, &destination)
-                        .await
-                        .map_err(Error::Io)
-                        .map(|()| stats)
-                }
-            }
-            Err(err) => Err(err),
-        };
-        staging.close().await?;
-        commit
+        })
+        .await
     }
 
     /// Transcode the first audio stream of a local file in-process via
     /// `libavformat` -> `AudioDecoder` -> `AudioResampler` -> `AudioEncoder` -> `Muxer`,
     /// publishing atomically without overwriting an existing destination.
+    ///
+    /// Staging creation, atomic hard-link publication, and staging cleanup all execute
+    /// under worker ownership while holding the concurrency permit, preventing late
+    /// publication or premature staging removal on timeout, cancellation, or drop.
     pub async fn transcode_audio(
         &self,
         input: &Path,
@@ -416,48 +473,80 @@ impl NativeFfmpeg {
             .ok_or_else(|| Error::Invalid("output needs a parent directory".into()))?;
         let name = output
             .file_name()
-            .ok_or_else(|| Error::Invalid("output needs a file name".into()))?;
+            .ok_or_else(|| Error::Invalid("output needs a file name".into()))?
+            .to_os_string();
         let parent = tokio::fs::canonicalize(parent).await?;
         let destination = parent.join(name);
-        let staging = StagedOutput::new(parent).await?;
-        let staged_file = staging.path().join("output");
         let max_packets = self.config.max_packets;
         let codec_name = options.codec.name().to_string();
         let format_name = options.container.name().to_string();
         let sample_rate = options.sample_rate;
         let channels = options.channels;
 
-        let staged_for_worker = staged_file.clone();
-        let result = self
-            .run_blocking(cancel, move |token| {
+        self.run_blocking(cancel, move |token| {
+            run_staged_worker(&parent, &destination, &token, |staged_file, token| {
                 transcode_audio_sync(
                     &input,
-                    &staged_for_worker,
+                    staged_file,
                     &codec_name,
                     &format_name,
                     sample_rate,
                     channels,
                     max_packets,
-                    &token,
+                    token,
                 )
             })
-            .await;
+        })
+        .await
+    }
+}
 
-        let commit = match result {
-            Ok(stats) => {
-                if cancel.is_cancelled() {
-                    Err(Error::Cancelled)
-                } else {
-                    tokio::fs::hard_link(&staged_file, &destination)
-                        .await
-                        .map_err(Error::Io)
-                        .map(|()| stats)
-                }
+fn run_staged_worker<T, F>(
+    parent: &Path,
+    destination: &Path,
+    cancel: &CancellationToken,
+    work: F,
+) -> Result<T>
+where
+    F: FnOnce(&Path, &CancellationToken) -> Result<T>,
+{
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "conversion destination already exists",
+            )
+            .into());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".streamforge-rs-native-")
+        .tempdir_in(parent)
+        .map_err(Error::Io)?;
+    let staged_file = staging.path().join("output");
+    let work_result = work(&staged_file, cancel);
+    let publish_result = match work_result {
+        Ok(stats) => {
+            if cancel.is_cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                std::fs::hard_link(&staged_file, destination)
+                    .map_err(Error::Io)
+                    .map(|()| stats)
             }
-            Err(err) => Err(err),
-        };
-        staging.close().await?;
-        commit
+        }
+        Err(err) => Err(err),
+    };
+    let close_result = staging.close().map_err(Error::Io);
+    match (publish_result, close_result) {
+        (Ok(stats), Ok(())) => Ok(stats),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(close_err)) => Err(close_err),
     }
 }
 
@@ -1097,4 +1186,141 @@ fn transcode_audio_sync(
         .flush()
         .map_err(|e| Error::Provider(format!("native muxer flush failed: {e}")))?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn timeout_retains_permit_until_blocking_worker_exits_under_max_jobs_one() {
+        let native = NativeFfmpeg::new(NativeConfig {
+            max_jobs: 1,
+            timeout: Duration::from_millis(40),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+
+        let cancel = CancellationToken::new();
+        let first = native
+            .run_blocking(&cancel, move |token| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = cancelled_tx.send(token.is_cancelled());
+                Ok(())
+            })
+            .await;
+        assert!(matches!(first, Err(Error::Timeout)));
+        entered_rx.await.unwrap();
+
+        // Worker is still running: permit MUST remain held and active_workers == 1.
+        let snap = native.resources();
+        assert_eq!(snap.admitted_jobs, 1);
+        assert_eq!(snap.active_workers, 1);
+        assert_eq!(snap.timed_out, 1);
+
+        // A second caller cannot enter while worker 1 holds the sole slot.
+        let cancel2 = CancellationToken::new();
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(30),
+            native.run_blocking(&cancel2, |_| Ok(42u32)),
+        )
+        .await;
+        assert!(blocked.is_err(), "second job must wait while worker 1 runs");
+
+        // Release worker 1 and confirm cooperative cancellation was signalled.
+        release_tx.send(()).unwrap();
+        assert!(cancelled_rx.await.unwrap());
+
+        for _ in 0..100 {
+            if native.resources().admitted_jobs == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let snap = native.resources();
+        assert_eq!(snap.admitted_jobs, 0);
+        assert_eq!(snap.active_workers, 0);
+
+        // Now a subsequent job succeeds cleanly.
+        let second = native
+            .run_blocking(&CancellationToken::new(), |_| Ok(99u32))
+            .await
+            .unwrap();
+        assert_eq!(second, 99);
+        assert_eq!(native.resources().completed, 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_future_signals_cancellation_holds_permit_and_prevents_late_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("late-output.mkv");
+        let parent = dir.path().to_path_buf();
+        let dest_for_worker = destination.clone();
+
+        let native = NativeFfmpeg::new(NativeConfig {
+            max_jobs: 1,
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (worker_done_tx, worker_done_rx) = tokio::sync::oneshot::channel();
+
+        let cancel = CancellationToken::new();
+        // Drive future until worker enters, then drop/abandon it by exiting the block.
+        {
+            let fut = native.run_blocking(&cancel, move |token| {
+                let res = run_staged_worker(&parent, &dest_for_worker, &token, |staged, _t| {
+                    std::fs::write(staged, b"staged-payload").map_err(Error::Io)?;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                });
+                let _ = worker_done_tx.send(res.is_err());
+                res
+            });
+            tokio::pin!(fut);
+            let entered = tokio::select! {
+                _ = &mut fut => false,
+                res = entered_rx => res.is_ok(),
+            };
+            assert!(entered);
+        }
+
+        let snap = native.resources();
+        assert_eq!(snap.abandoned, 1);
+        assert_eq!(snap.admitted_jobs, 1);
+        assert_eq!(snap.active_workers, 1);
+
+        // Let worker finish: it must see cancellation, skip hard_link, clean staging, and release permit.
+        release_tx.send(()).unwrap();
+        assert!(worker_done_rx.await.unwrap());
+
+        for _ in 0..100 {
+            if native.resources().admitted_jobs == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !destination.exists(),
+            "abandoned job must never publish late"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "staging directory must be cleaned up by worker"
+        );
+        let snap = native.resources();
+        assert_eq!(snap.admitted_jobs, 0);
+        assert_eq!(snap.active_workers, 0);
+    }
 }
