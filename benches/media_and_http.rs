@@ -324,7 +324,8 @@ async fn run(mode: &str, fixture_arg: Option<&str>) {
         };
         let t0 = Instant::now();
         for i in 0..http_iters {
-            let offset = u64::from((i * 4096) % (200 * 1024));
+            let max_offset = (payload_size - 4096) as u32;
+            let offset = u64::from((i * 4096) % max_offset);
             r.seek(SeekFrom::Start(offset)).await.unwrap();
             let mut buf = [0u8; 1024];
             r.read_exact(&mut buf).await.unwrap();
