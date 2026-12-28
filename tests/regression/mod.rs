@@ -97,3 +97,7 @@ mod regression_20261217_233900_retry_reserved_rtcp_port;
 #[cfg(all(feature = "torrent", feature = "http"))]
 #[path = "20261219_212827_restoreTorrentPeerDiscoveryAndDhtBootstrap.rs"]
 mod regression_20261219_212827_restore_torrent_peer_discovery_and_dht_bootstrap;
+
+#[cfg(feature = "ffmpeg")]
+#[path = "20261228_155000_preventTerminalEventBackpressureDeadlock.rs"]
+mod regression_20261228_155000_prevent_terminal_event_backpressure_deadlock;

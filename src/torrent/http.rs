@@ -416,7 +416,15 @@ async fn serve(
     } else {
         None
     };
-    respond(timeout, &mut socket,status,&format!("Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {count}\r\n{extra}")).await?;
+    respond(
+        timeout,
+        &mut socket,
+        status,
+        &format!(
+            "Accept-Ranges: bytes\r\nETag: \"streamforge-bridge-{length}\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {count}\r\n{extra}"
+        ),
+    )
+    .await?;
     if let Some(reader) = reader.as_mut() {
         let mut cursor = start;
         read_position.store(cursor, Ordering::Relaxed);
