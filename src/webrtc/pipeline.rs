@@ -334,9 +334,11 @@ where
 /// observations to `events`.
 ///
 /// Non-terminal recovery scheduling uses [`crate::core::Events::try_send`] so
-/// slow consumers cannot stall recovery; terminal failures use lossless
-/// [`crate::core::Events::send`] bounded by `cancel` (ignoring a closed
-/// receiver so the underlying error is preserved).
+/// slow consumers cannot stall recovery; terminal failures use
+/// [`crate::core::Events::send_terminal`] bounded by `cancel` and
+/// [`crate::core::Events::DEFAULT_TERMINAL_TIMEOUT`], recording any delivery
+/// failure in [`crate::core::Events::failed_terminal`] without masking the
+/// underlying error.
 pub async fn recover_with_events<T, F, Fut>(
     policy: RecoveryPolicy,
     events: &crate::core::Events,
@@ -431,7 +433,9 @@ where
                         message: err.to_string(),
                         terminal: true,
                     });
-                    let _ = events.send(event, cancel).await;
+                    let _ = events
+                        .send_terminal(event, crate::core::Events::DEFAULT_TERMINAL_TIMEOUT, cancel)
+                        .await;
                 }
                 return Err(err);
             }

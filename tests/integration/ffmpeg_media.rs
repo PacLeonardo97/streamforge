@@ -1192,69 +1192,94 @@ async fn probe_populates_extended_media_track_metadata_and_hdr_fields() {
 
 #[tokio::test]
 async fn pcm_stream_with_events_emits_progress_and_protects_terminal_events_under_saturation() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("events.wav");
-    media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("events.wav");
+        media::write_sine_wav(&input, 48_000, 2, 48_000, 440.0).await;
 
-    let api = Ffmpeg::new(Config::default()).unwrap();
-    let cancel = CancellationToken::new();
+        let api = Ffmpeg::new(Config::default()).unwrap();
+        let cancel = CancellationToken::new();
 
-    // 1. Generous queue: Started -> Progress -> Stopped.
-    let (events, mut rx) = streamforge_rs::Events::channel(64).unwrap();
-    let mut sink = Vec::new();
-    let stats = api
-        .pcm_stream_with_events(
+        // 1. Concurrent consumer on a bounded queue: Started -> Progress -> Stopped.
+        let (events, mut rx) = streamforge_rs::Events::channel(16).unwrap();
+        let collector = tokio::spawn(async move {
+            let mut emitted = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                emitted.push(ev);
+            }
+            emitted
+        });
+        let mut sink = Vec::new();
+        let stats = api
+            .pcm_stream_with_events(
+                &input,
+                PcmStreamConfig::default(),
+                &mut sink,
+                &events,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(stats.bytes > 0);
+        assert_eq!(events.failed_terminal(), 0);
+        drop(events);
+        let emitted = collector.await.unwrap();
+        assert!(matches!(
+            emitted.first(),
+            Some(streamforge_rs::Event::Started)
+        ));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            streamforge_rs::Event::Progress(p) if p.bytes_processed > 0 && p.position.is_some()
+        )));
+        assert!(matches!(
+            emitted.last(),
+            Some(streamforge_rs::Event::Stopped)
+        ));
+
+        // 2. Deterministic saturation on capacity=1 queue: hold the queue full until
+        //    non-terminal Progress events are shed, then drain and confirm terminal Stopped arrives.
+        let (sat_events, mut sat_rx) = streamforge_rs::Events::channel(1).unwrap();
+        let sat_events_probe = sat_events.clone();
+        let drain_task = tokio::spawn(async move {
+            // Wait deterministically until at least one non-terminal event is shed
+            // (or a short safety bound elapses) before draining.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while sat_events_probe.dropped_non_terminal() == 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(sat_events_probe);
+            let mut seen_stopped = false;
+            while let Some(ev) = sat_rx.recv().await {
+                if matches!(ev, streamforge_rs::Event::Stopped) {
+                    seen_stopped = true;
+                }
+            }
+            seen_stopped
+        });
+        let mut sink2 = Vec::new();
+        api.pcm_stream_with_events(
             &input,
             PcmStreamConfig::default(),
-            &mut sink,
-            &events,
+            &mut sink2,
+            &sat_events,
             &cancel,
         )
         .await
         .unwrap();
-    assert!(stats.bytes > 0);
-    let mut emitted = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
-        emitted.push(ev);
-    }
-    assert!(matches!(
-        emitted.first(),
-        Some(streamforge_rs::Event::Started)
-    ));
-    assert!(emitted.iter().any(|e| matches!(
-        e,
-        streamforge_rs::Event::Progress(p) if p.bytes_processed > 0 && p.position.is_some()
-    )));
-    assert!(matches!(
-        emitted.last(),
-        Some(streamforge_rs::Event::Stopped)
-    ));
-
-    // 2. Saturated capacity=1 queue: non-terminal Progress events shed while terminal Stopped is delivered once drained.
-    let (sat_events, mut sat_rx) = streamforge_rs::Events::channel(1).unwrap();
-    let drain_task = tokio::spawn(async move {
-        let mut seen_stopped = false;
-        while let Some(ev) = sat_rx.recv().await {
-            if matches!(ev, streamforge_rs::Event::Stopped) {
-                seen_stopped = true;
-            }
-            tokio::task::yield_now().await;
-        }
-        seen_stopped
-    });
-    let mut sink2 = Vec::new();
-    api.pcm_stream_with_events(
-        &input,
-        PcmStreamConfig::default(),
-        &mut sink2,
-        &sat_events,
-        &cancel,
-    )
+        assert!(
+            sat_events.dropped_non_terminal() > 0,
+            "capacity=1 queue with delayed drain must deterministically shed non-terminal events"
+        );
+        assert_eq!(sat_events.failed_terminal(), 0);
+        drop(sat_events);
+        assert!(
+            drain_task.await.unwrap(),
+            "terminal Stopped must be delivered once saturated queue drains"
+        );
+    })
     .await
-    .unwrap();
-    drop(sat_events);
-    assert!(
-        drain_task.await.unwrap(),
-        "terminal Stopped must be delivered"
-    );
+    .expect("pcm_stream_with_events test exceeded bounded deadline");
 }

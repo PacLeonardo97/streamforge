@@ -461,15 +461,23 @@ impl Event {
 /// Cancellation-aware bounded event sender.
 ///
 /// Uses a bounded Tokio channel. [`Self::send`] applies lossless backpressure
-/// until capacity is available or cancellation fires. [`Self::try_send`] sheds
-/// only non-terminal events when full and records every shed event in
-/// [`Self::dropped_non_terminal`]; terminal events are never silently dropped.
+/// until capacity is available or cancellation fires. [`Self::send_with_timeout`]
+/// and [`Self::send_terminal`] bound delivery by both cancellation and an explicit
+/// deadline so slow or absent consumers cannot deadlock media operations.
+/// [`Self::try_send`] sheds only non-terminal events when full and records every
+/// shed event in [`Self::dropped_non_terminal`]; failed terminal deliveries are
+/// never silently discarded and are counted in [`Self::failed_terminal`].
 #[derive(Clone)]
 pub struct Events {
     tx: mpsc::Sender<Event>,
     dropped_non_terminal: Arc<AtomicU64>,
+    failed_terminal: Arc<AtomicU64>,
 }
 impl Events {
+    /// Default upper bound for terminal lifecycle event delivery when a caller
+    /// does not drain the event channel promptly.
+    pub const DEFAULT_TERMINAL_TIMEOUT: Duration = Duration::from_secs(2);
+
     /// Create a bounded queue. Zero capacity returns a configuration error.
     pub fn channel(capacity: usize) -> Result<(Self, mpsc::Receiver<Event>)> {
         if capacity == 0 || capacity > tokio::sync::Semaphore::MAX_PERMITS {
@@ -480,15 +488,66 @@ impl Events {
             Self {
                 tx,
                 dropped_non_terminal: Arc::new(AtomicU64::new(0)),
+                failed_terminal: Arc::new(AtomicU64::new(0)),
             },
             rx,
         ))
     }
     /// Wait for capacity or cancellation; receiver closure is an explicit error.
     pub async fn send(&self, event: Event, cancel: &CancellationToken) -> Result<()> {
-        tokio::select! { biased;
+        let terminal = event.is_terminal();
+        let outcome = tokio::select! { biased;
             () = cancel.cancelled() => Err(Error::Cancelled),
             result = self.tx.send(event) => result.map_err(|_| Error::Unsupported("event receiver closed"))
+        };
+        if terminal && outcome.is_err() {
+            self.failed_terminal.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+    /// Wait for capacity up to `timeout` or until `cancel` fires.
+    ///
+    /// Returns `Err(Error::Cancelled)` on cancellation, `Err(Error::Timeout)`
+    /// when `timeout` elapses while the bounded queue remains full, and
+    /// `Err(Error::Unsupported)` when the receiver is closed. Failed deliveries
+    /// of terminal events are recorded in [`Self::failed_terminal`].
+    pub async fn send_with_timeout(
+        &self,
+        event: Event,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let terminal = event.is_terminal();
+        let outcome = tokio::select! { biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            result = tokio::time::timeout(timeout, self.tx.send(event)) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(Error::Unsupported("event receiver closed")),
+                Err(_) => Err(Error::Timeout),
+            }
+        };
+        if terminal && outcome.is_err() {
+            self.failed_terminal.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+    /// Deliver a terminal lifecycle event without risking an unbounded deadlock.
+    ///
+    /// If `cancel` is already triggered (for example, when reporting a terminal
+    /// cancellation failure), attempts a non-blocking enqueue via [`Self::try_send`]
+    /// so available capacity is still used without blocking. Otherwise waits up
+    /// to `timeout` or until `cancel` fires via [`Self::send_with_timeout`].
+    /// Any delivery failure is recorded in [`Self::failed_terminal`].
+    pub async fn send_terminal(
+        &self,
+        event: Event,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            self.try_send(event).map(|_| ())
+        } else {
+            self.send_with_timeout(event, timeout, cancel).await
         }
     }
     /// Attempt to enqueue an event without waiting.
@@ -496,16 +555,21 @@ impl Events {
     /// When the bounded queue is full:
     /// - Non-terminal events are shed, [`Self::dropped_non_terminal`] is incremented,
     ///   and `Ok(false)` is returned.
-    /// - Terminal events are never silently dropped and return `Err(Error::Exhausted)`.
+    /// - Terminal events are never silently dropped: [`Self::failed_terminal`] is
+    ///   incremented and `Err(Error::Exhausted)` is returned.
     pub fn try_send(&self, event: Event) -> Result<bool> {
         let terminal = event.is_terminal();
         match self.tx.try_send(event) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Closed(_)) => {
+                if terminal {
+                    self.failed_terminal.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(Error::Unsupported("event receiver closed"))
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if terminal {
+                    self.failed_terminal.fetch_add(1, Ordering::Relaxed);
                     Err(Error::Exhausted("event queue full for terminal event"))
                 } else {
                     self.dropped_non_terminal.fetch_add(1, Ordering::Relaxed);
@@ -517,6 +581,11 @@ impl Events {
     /// Total number of non-terminal events shed by [`Self::try_send`] due to backpressure.
     pub fn dropped_non_terminal(&self) -> u64 {
         self.dropped_non_terminal.load(Ordering::Relaxed)
+    }
+    /// Total number of terminal lifecycle events whose delivery failed due to
+    /// saturation timeout, cancellation, or a closed receiver.
+    pub fn failed_terminal(&self) -> u64 {
+        self.failed_terminal.load(Ordering::Relaxed)
     }
 }
 /// Run a future under an operation deadline and cooperative cancellation.

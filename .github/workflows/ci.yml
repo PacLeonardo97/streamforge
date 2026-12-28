@@ -238,6 +238,34 @@ jobs:
           restore-keys: |
             ci-v1-${{ matrix.target }}-
 
-      - name: Quality gates
+      - name: Rustfmt
         shell: bash
-        run: bash scripts/quality.sh
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check
+        shell: bash
+        run: cargo check --all-targets --all-features --locked
+
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Rust tests
+        shell: bash
+        run: cargo test --all-targets --all-features --locked
+
+      - name: Doc tests
+        shell: bash
+        run: cargo test --doc --all-features --locked
+
+      - name: Rustdoc
+        shell: bash
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
+
+      - name: Regression registry verification
+        shell: bash
+        run: python3 scripts/check-regressions.py --verify-only
+
+      - name: Python script tests
+        shell: bash
+        run: python3 -m unittest discover -s scripts/tests -v

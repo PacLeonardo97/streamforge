@@ -36,10 +36,14 @@ for filename, module in entries:
     expected.update(f"{module}::{test}" for test in tests)
 if errors:
     sys.exit("\n".join(errors))
+verify_only = "--verify-only" in sys.argv[1:]
 command = ["cargo", "test", "-p", "streamforge-rs", "--test", "regression", "--all-features", "--locked"]
 listed = subprocess.run(command + ["--", "--list"], cwd=root, text=True, capture_output=True, check=True)
 actual = {line.removesuffix(": test") for line in listed.stdout.splitlines() if line.endswith(": test")}
 if actual != expected:
     sys.exit(f"executable discovery mismatch: expected={sorted(expected)}, actual={sorted(actual)}")
-subprocess.run(command, cwd=root, check=True)
-print(f"Verified and executed {len(expected)} regression tests in {len(files)} files")
+if verify_only:
+    print(f"Verified registration and executable discovery of {len(expected)} regression tests in {len(files)} files")
+else:
+    subprocess.run(command, cwd=root, check=True)
+    print(f"Verified and executed {len(expected)} regression tests in {len(files)} files")

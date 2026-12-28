@@ -9,5 +9,5 @@ cargo test --doc --all-features --locked
 
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
 
-python3 scripts/check-regressions.py
+python3 scripts/check-regressions.py --verify-only
 python3 -m unittest discover -s scripts/tests -v

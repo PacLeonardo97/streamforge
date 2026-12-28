@@ -1041,6 +1041,12 @@ impl Ffmpeg {
     /// Decode a local file incrementally into a caller-owned sink while emitting
     /// bounded [`crate::core::Event::Started`], [`crate::core::Event::Progress`],
     /// [`crate::core::Event::Failed`], and [`crate::core::Event::Stopped`] events.
+    ///
+    /// Subprocesses and process concurrency permits are released before awaiting
+    /// terminal event delivery. Terminal delivery is bounded by cancellation and
+    /// `self.config.timeout.min(Events::DEFAULT_TERMINAL_TIMEOUT)`, recording any
+    /// undelivered terminal event in [`crate::core::Events::failed_terminal`]
+    /// without masking the underlying media result.
     pub async fn pcm_stream_with_events(
         &self,
         input: &Path,
@@ -1095,7 +1101,7 @@ impl Ffmpeg {
     ) -> Result<PcmStreamStats> {
         let frame_bytes = options.validate()?;
 
-        let _permit = self.process_permit(cancel).await?;
+        let permit = self.process_permit(cancel).await?;
 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -1166,24 +1172,24 @@ impl Ffmpeg {
         )
         .await;
         child.finish(&result, false);
+        drop(child);
+        drop(permit);
         if let Some(events) = events {
-            match &result {
-                Ok(_) => {
-                    let _ = events.send(crate::core::Event::Stopped, cancel).await;
-                }
-                Err(err) => {
-                    let _ = events
-                        .send(
-                            crate::core::Event::Failed(crate::core::FailureEvent {
-                                category: crate::core::FailureCategory::from_error(err),
-                                message: err.to_string(),
-                                terminal: true,
-                            }),
-                            cancel,
-                        )
-                        .await;
-                }
-            }
+            let event_timeout = self
+                .config
+                .timeout
+                .min(crate::core::Events::DEFAULT_TERMINAL_TIMEOUT);
+            let terminal_event = match &result {
+                Ok(_) => crate::core::Event::Stopped,
+                Err(err) => crate::core::Event::Failed(crate::core::FailureEvent {
+                    category: crate::core::FailureCategory::from_error(err),
+                    message: err.to_string(),
+                    terminal: true,
+                }),
+            };
+            let _ = events
+                .send_terminal(terminal_event, event_timeout, cancel)
+                .await;
         }
         result
     }
